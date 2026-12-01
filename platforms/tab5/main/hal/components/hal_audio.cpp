@@ -13,6 +13,8 @@
 #include <freertos/task.h>
 #include <thread>
 #include <mutex>
+#include <algorithm>
+#include <cstdlib>
 #include <audio_player.h>
 
 static const char* TAG = "audio";
@@ -184,12 +186,31 @@ static void _rec_test_task(void* param)
         }
     }
 
+    // Normalize: raw mic samples are quiet, so scale the recording so its peak
+    // reaches ~90% of full scale (gain capped at 32x to avoid blowing up silence)
+    {
+        int16_t* out = _rec_test_data.audio_buffer;
+        int peak     = 1;
+        for (size_t i = 0; i < audio_buffer_size; ++i) {
+            int v = std::abs((int)out[i]);
+            if (v > peak) peak = v;
+        }
+        float scale = std::min(29490.0f / peak, 32.0f);
+        if (scale > 1.0f) {
+            for (size_t i = 0; i < audio_buffer_size; ++i) {
+                out[i] = (int16_t)std::clamp((int)(out[i] * scale), -32768, 32767);
+            }
+        }
+        mclog::tagInfo(TAG, "rec peak {}, playback gain x{:.1f}", peak, scale);
+    }
+
     _rec_test_data.mutex.lock();
     _rec_test_data.state = hal::HalBase::MIC_TEST_PLAYING;
     _rec_test_data.mutex.unlock();
 
     size_t bytes_written = 0;
-    codec_handle->set_volume(_current_speaker_volume);
+    // Launcher volume slider is removed on this branch, so play back recordings at full volume
+    codec_handle->set_volume(100);
     codec_handle->i2s_reconfig_clk_fn(48000, 16, I2S_SLOT_MODE_STEREO);
 
     mclog::tagInfo(TAG, "start playback");

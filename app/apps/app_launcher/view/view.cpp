@@ -35,22 +35,10 @@ void LauncherView::init()
     _img_bg->setAlign(LV_ALIGN_CENTER);
     _img_bg->setSrc(&launcher_bg);
 
-    // Install panels
-    _panels.push_back(std::make_unique<PanelRtc>());
-    _panels.push_back(std::make_unique<PanelLcdBacklight>());
-    _panels.push_back(std::make_unique<PanelSpeakerVolume>());
-    _panels.push_back(std::make_unique<PanelPowerMonitor>());
-    _panels.push_back(std::make_unique<PanelImu>());
-    _panels.push_back(std::make_unique<PanelSwitches>());
-    _panels.push_back(std::make_unique<PanelPower>());
+    // Install panels (stripped down to camera + mic recording demos)
     _panels.push_back(std::make_unique<PanelCamera>());
     _panels.push_back(std::make_unique<PanelDualMic>());
     _panels.push_back(std::make_unique<PanelHeadphone>());
-    _panels.push_back(std::make_unique<PanelSdCard>());
-    _panels.push_back(std::make_unique<PanelI2cScan>());
-    _panels.push_back(std::make_unique<PanelGpioTest>());
-    _panels.push_back(std::make_unique<PanelMusic>());
-    _panels.push_back(std::make_unique<PanelComMonitor>());
 
     for (auto& panel : _panels) {
         panel->init();
