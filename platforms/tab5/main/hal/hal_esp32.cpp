@@ -282,6 +282,19 @@ static void time_command_task(void* arg)
                 t.tm_mon -= 1;
                 hal->setRtcTime(t);
                 mclog::tagInfo(_tag, "SETTIME ok");
+            } else if (line.rfind("BEEP", 0) == 0) {
+                // Speaker test: "BEEP [freq Hz] [volume %]", 0.5 s through the same path as the kiss melody
+                int freq = 880, vol = -1;
+                sscanf(line.c_str(), "BEEP %d %d", &freq, &vol);
+                if (vol >= 0) hal->setSpeakerVolume(vol);
+                std::vector<int16_t> tone(48000 / 2 * 2);
+                for (size_t k = 0; k < tone.size() / 2; k++) {
+                    int16_t v      = (int16_t)(16000 * sinf(2.0f * 3.14159265f * freq * k / 48000.0f));
+                    tone[k * 2]     = v;
+                    tone[k * 2 + 1] = v;
+                }
+                mclog::tagInfo(_tag, "BEEP {} Hz", freq);
+                hal->audioPlay(tone);
             }
             line.clear();
         }

@@ -75,12 +75,15 @@ void _audio_play_task(void* param)
             {
                 std::lock_guard<std::mutex> play_lock(_codec_play_mutex);
                 bsp_codec_config_t* codec_handle = bsp_get_codec_handle();
-                codec_handle->set_volume(_current_speaker_volume);
-                codec_handle->i2s_reconfig_clk_fn(48000, 16, I2S_SLOT_MODE_STEREO);
-                codec_handle->i2s_write(_audio_task_data.audio_data.data(),
-                                        _audio_task_data.audio_data.size() * sizeof(uint16_t), &bytes_written,
-                                        portMAX_DELAY);
+                esp_err_t e_vol = codec_handle->set_volume(_current_speaker_volume);
+                esp_err_t e_clk = codec_handle->i2s_reconfig_clk_fn(48000, 16, I2S_SLOT_MODE_STEREO);
+                esp_err_t e_wr  = codec_handle->i2s_write(_audio_task_data.audio_data.data(),
+                                                          _audio_task_data.audio_data.size() * sizeof(uint16_t),
+                                                          &bytes_written, portMAX_DELAY);
+                mclog::tagInfo(TAG, "play: volume {} reconfig {} write {}", (int)e_vol, (int)e_clk, (int)e_wr);
                 _last_play_end_ms = esp_timer_get_time() / 1000;
+                mclog::tagInfo(TAG, "played {} of {} bytes at volume {}%", bytes_written,
+                               _audio_task_data.audio_data.size() * sizeof(uint16_t), _current_speaker_volume);
             }
 
             _audio_task_data.mutex.lock();

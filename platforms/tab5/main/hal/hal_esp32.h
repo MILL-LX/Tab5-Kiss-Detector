@@ -61,6 +61,7 @@ public:
     void captureKissFrame() override;
     void holdKissFrame(uint32_t frameId) override;
     void setKissFrameCapture(bool on) override;
+    void keepKissFrame(uint32_t frameId) override;
     void saveKissFrame(const std::string& label) override;
     std::string getLastKissPhoto() override;
     const uint8_t* getKissFrame() override;
@@ -71,6 +72,8 @@ public:
     void printerWriteTicket(const std::string& head) override;
     bool getPrintStories() override;
     void setPrintStories(bool enable) override;
+    float getFaceDetThreshold() override;
+    void setFaceDetThreshold(float thr, bool save) override;
 
     void setSpeakerVolume(uint8_t volume) override;
     uint8_t getSpeakerVolume() override;

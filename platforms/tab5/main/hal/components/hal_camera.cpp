@@ -233,6 +233,8 @@ errout:
 #define DET_H           360
 #define DET_SCALE       2
 #define DET_FRAME_EVERY 1
+#define FACE_HOLD_MS    800  // reuse the last face for this long when the detector misses it
+#define FACE_SMOOTH     0.4f // weight of a new detection blended into the tracked face
 
 static std::atomic<bool> kiss_sensing_enabled{false};
 static std::atomic<bool> det_buf_busy{false};
@@ -251,9 +253,17 @@ static uint8_t* ring_buf[RING_N] = {};
 static uint32_t ring_id[RING_N]  = {};
 static std::mutex ring_mutex;
 static bool ring_ok = false;
-static std::atomic<bool> ring_armed{false};  // copy frames into the ring only while a pucker may be happening
+static std::atomic<bool> ring_armed{false};
+static std::atomic<uint32_t> ring_keep_id{0};  // photo candidate: never overwritten while kept  // copy frames into the ring only while a pucker may be happening
 
 extern void kiss_mic_listener_set_enable(bool enable);
+
+// Face detector confidence threshold, set from the UI; applied by the inference task between runs
+static std::atomic<float> face_thr_req{-1.0f};
+void kiss_face_threshold_apply(float thr)
+{
+    face_thr_req = thr;
+}
 
 
 // Measure lip width/height from colour inside a box around the mouth keypoints of the detection image.
@@ -373,11 +383,14 @@ static void face_inference_task(void* arg)
     HumanFaceDetect* detector = new HumanFaceDetect();
     // Default 0.5 confidence lost the face on most frames, often while puckering or with a hand near the
     // mouth; accept weaker detections in both stages (the largest face is still the one tracked)
-    detector->set_score_thr(0.3f, 0);
-    detector->set_score_thr(0.3f, 1);
+    float face_thr = GetHAL()->getFaceDetThreshold();
+    detector->set_score_thr(face_thr, 0);
+    detector->set_score_thr(face_thr, 1);
     uint32_t fps_window_start = 0;
     int fps_count             = 0;
     bool logged_kp_order      = false;
+    hal::HalBase::FaceDet_t last_face;
+    uint32_t last_face_ms = 0;
 
     while (true) {
         if (xSemaphoreTake(det_frame_sem, portMAX_DELAY) != pdTRUE) {
@@ -393,6 +406,12 @@ static void face_inference_task(void* arg)
             .height   = DET_H,
             .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE,
         };
+        float thr_req = face_thr_req.exchange(-1.0f);
+        if (thr_req > 0 && thr_req != face_thr) {
+            face_thr = thr_req;
+            detector->set_score_thr(face_thr, 0);
+            detector->set_score_thr(face_thr, 1);
+        }
         auto& results = detector->run(img);
 
         std::vector<hal::HalBase::FaceDet_t> faces;
@@ -417,6 +436,41 @@ static void face_inference_task(void* arg)
                          r.keypoint[6], r.keypoint[7], r.keypoint[8], r.keypoint[9], r.box[0], r.box[1], r.box[2],
                          r.box[3], r.score);
             }
+            // Steady the tracked face: its box and keypoints jitter by 10-20% between frames even when the head
+            // is still, which moved the lip measurement window around. A detection close to the tracked face is
+            // blended into it; a far or much different one restarts the track.
+            if (last_face_ms && frame_time - last_face_ms < FACE_HOLD_MS) {
+                float cx0 = last_face.x + last_face.w / 2, cy0 = last_face.y + last_face.h / 2;
+                float cx1 = f.x + f.w / 2, cy1 = f.y + f.h / 2;
+                float near = 0.25f * last_face.w;
+                float size = f.w / std::max(1.0f, last_face.w);
+                if (std::fabs(cx1 - cx0) < near && std::fabs(cy1 - cy0) < near && size > 0.7f && size < 1.4f) {
+                    const float a = FACE_SMOOTH;
+                    f.x = last_face.x + a * (f.x - last_face.x);
+                    f.y = last_face.y + a * (f.y - last_face.y);
+                    f.w = last_face.w + a * (f.w - last_face.w);
+                    f.h = last_face.h + a * (f.h - last_face.h);
+                    for (int k = 0; k < 5; k++) {
+                        f.kp[k][0] = last_face.kp[k][0] + a * (f.kp[k][0] - last_face.kp[k][0]);
+                        f.kp[k][1] = last_face.kp[k][1] + a * (f.kp[k][1] - last_face.kp[k][1]);
+                    }
+                }
+            }
+            measure_lips((const uint16_t*)det_buf, DET_W, DET_H, f);
+            faces.push_back(f);
+        }
+        int detected = (int)faces.size();
+        if (!faces.empty()) {
+            auto best = std::max_element(faces.begin(), faces.end(), [](const auto& a, const auto& b) {
+                return a.w * a.h < b.w * b.h;
+            });
+            last_face    = *best;
+            last_face_ms = frame_time;
+        } else if (last_face_ms && frame_time - last_face_ms < FACE_HOLD_MS) {
+            // Missed detection: measure the lips where the face was a moment ago
+            hal::HalBase::FaceDet_t f = last_face;
+            f.held     = true;
+            f.lipValid = false;
             measure_lips((const uint16_t*)det_buf, DET_W, DET_H, f);
             faces.push_back(f);
         }
@@ -432,7 +486,8 @@ static void face_inference_task(void* arg)
             fps              = fps_count * 1000.0f / (now - fps_window_start);
             fps_window_start = now;
             fps_count        = 0;
-            ESP_LOGI(TAG, "face det %.1f fps, %d face(s), last run %lu ms (waited %lu ms)", fps, (int)faces.size(),
+            ESP_LOGI(TAG, "face det %.1f fps, %d face(s)%s, last run %lu ms (waited %lu ms)", fps, detected,
+                     faces.size() > (size_t)detected ? " +held" : "",
                      (unsigned long)(now - frame_time), (unsigned long)wait_ms);
         }
 
@@ -680,6 +735,11 @@ void HalEsp32::captureKissFrame()
 void HalEsp32::setKissFrameCapture(bool on)
 {
     ring_armed = on;
+}
+
+void HalEsp32::keepKissFrame(uint32_t frameId)
+{
+    ring_keep_id = frameId;
 }
 
 void HalEsp32::holdKissFrame(uint32_t frameId)
@@ -1088,9 +1148,15 @@ void app_camera_display(void* arg)
                     if (ring_ok && ring_armed) {
                     // Plain CPU copy of the raw (unmirrored) frame: a PPA mirror-copy of a full frame took ~60 ms
                     // here and halved the camera loop. The mirror is done once, when a frame becomes the photo.
-                    int slot = seq % RING_N;
+                    // Oldest slot that isn't the kept photo candidate (the release is confirmed several frames
+                    // after the photo frame, which a plain round-robin had already overwritten)
+                    int slot = -1;
+                    for (int i = 0; i < RING_N; i++) {
+                        if (ring_id[i] != 0 && ring_id[i] == ring_keep_id) continue;
+                        if (slot < 0 || ring_id[i] < ring_id[slot]) slot = i;
+                    }
                     esp_cache_msync(camera->buffer[buf.index], RING_FRAME_SIZE,
-                                    ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+                                    ESP_CACHE_MSYNC_FLAG_DIR_M2C);  // frame buffers are cache-line aligned
                     memcpy(ring_buf[slot], camera->buffer[buf.index], RING_FRAME_SIZE);
                     ring_id[slot] = seq;
                     }

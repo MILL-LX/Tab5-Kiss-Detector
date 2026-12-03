@@ -20,6 +20,10 @@ void AirKissDetector::reset()
     _baseline_lip.clear();
     _baseline_kp.clear();
     _recent_n.clear();
+    _eye_hist.clear();
+    _box_recent.clear();
+    _baseline_eye = 0;
+    _moving       = false;
     _smacks.clear();
     _low_frames       = 0;
     _recover_frames   = 0;
@@ -40,9 +44,7 @@ bool AirKissDetector::pick_face(const std::vector<hal::HalBase::FaceDet_t>& face
 {
     const hal::HalBase::FaceDet_t* best = nullptr;
     for (auto& f : faces) {
-        if (f.score < 0.5f) {
-            continue;
-        }
+        // No score filter here: the HAL's detector already applies the confidence threshold set on screen
         if (!best || f.w * f.h > best->w * best->h) {
             best = &f;
         }
@@ -136,8 +138,9 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
     static uint32_t last_log = 0;
     if (t - last_log > 500 || r < 0.95f * b) {
         last_log = t;
-        mclog::tagInfo(_tag, "{} r {:.3f} / baseline {:.3f} = {:.2f} (kp {:.3f}, lip {:.3f}, h/w {:.2f})",
-                       _out.lipMetric ? "lip" : "kp", r, b, r / b, _out.kpRatio, _out.lipRatio, _out.lipAspect);
+        mclog::tagInfo(_tag, "{} r {:.3f} / baseline {:.3f} = {:.2f} (kp {:.3f}, lip {:.3f}, h/w {:.2f}, box {:.0f})",
+                       _out.lipMetric ? "lip" : "kp", r, b, r / b, _out.kpRatio, _out.lipRatio, _out.lipAspect,
+                       _out.face.w);
     }
 
     bool low = r < puckerFactor * b;
@@ -145,9 +148,10 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
         if (t - _pucker_start_ms > maxPuckerMs) {
             _pucker_too_long = true;
         }
-        // Released when the raw width has been back near rest for releaseFrames frames in a row; the kiss
-        // time is the first of those frames
-        if (_last_raw >= recoverFactor * b) {
+        // Released when the smoothed width has been back near rest for releaseFrames frames in a row (the raw
+        // lip width flickers back to rest on single frames during a held pucker); the kiss time is the first
+        // of those frames
+        if (_release_r >= recoverFactor * b) {
             if (_recover_frames++ == 0) {
                 _recover_start_ms = t;
             }
@@ -226,39 +230,84 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
         if (pick_face(faces)) {
             _out.hasFace  = true;
             _last_face_ms = frame_ms;
-            // The lip measurement drops out on many frames (often on the pucker itself), so the two metrics
-            // alternate. Each is compared with its own resting baseline, and the smoothing and pucker counts run
-            // on that normalised value, so alternating metrics neither reset nor end a pucker.
-            bool use_lip   = _out.lipRatio > 0;
-            _out.lipMetric = use_lip;
-            _bs            = use_lip ? &_baseline_lip : &_baseline_kp;
-            float raw_m    = use_lip ? _out.lipRatio : _out.kpRatio;
-            float b_m      = baseline();
-            if (b_m > 0) {
-                _recent_n.push_back(raw_m / b_m);
-                while (_recent_n.size() > 3) {
-                    _recent_n.pop_front();
+            // Distance changes: the lip measurement doesn't scale perfectly with the face, so moving away from
+            // the camera read as a narrowing mouth. While the face size is changing, nothing counts. (Rebuilding
+            // the baselines at each new size was tried and dropped: the box jumps so much that it kept blinding
+            // the detector for ~0.7 s at a time.) Face size = detection box
+            // width, median of 3: the eye keypoints jump by ~20% on a pucker, so eye distance can't be used.
+            bool moving = false;
+            if (!_out.face.held) {
+                _box_recent.push_back(_out.face.w);
+                while (_box_recent.size() > 3) {
+                    _box_recent.pop_front();
                 }
+                std::vector<float> bm(_box_recent.begin(), _box_recent.end());
+                std::sort(bm.begin(), bm.end());
+                float eye_d = bm[bm.size() / 2];
+                _eye_hist.push_back({frame_ms, eye_d});
+                while (!_eye_hist.empty() && frame_ms - _eye_hist.front().t > movingWindowMs) {
+                    _eye_hist.pop_front();
+                }
+                float lo = eye_d, hi = eye_d;
+                for (auto& s : _eye_hist) {
+                    lo = std::min(lo, s.r);
+                    hi = std::max(hi, s.r);
+                }
+                moving = hi > lo * (1.0f + movingScale);
             } else {
-                _recent_n.clear();
+                moving = _moving;  // stale keypoints: keep the last verdict
             }
-            std::vector<float> m(_recent_n.begin(), _recent_n.end());
-            std::sort(m.begin(), m.end());
-            _out.ratio = m.empty() ? raw_m : m[m.size() / 2] * b_m;
-            _last_raw  = raw_m;
-            bool was_active = _pucker_active;
-            on_ratio(frame_ms, _out.ratio);
-            // Kiss photo frame: the last frame where the raw (unsmoothed) ratio still showed the pucker, so the
-            // photo is taken just before the pucker ends rather than after it
-            float raw = raw_m;
-            if (_pucker_active && (!was_active || raw < puckerFactor * _out.baseline)) {
-                _out.photoFrameId = frame_id;
+            if (moving) {
+                _low_frames = 0;
+                _recent_n.clear();
+                if (_pucker_active) {
+                    mclog::tagInfo(_tag, "face moving: pucker dropped");
+                    _pucker_too_long = true;
+                    close_pucker(frame_ms);
+                }
+            }
+            _moving = moving;
+            // A held face (detector missed it) only gives a lip measurement: its keypoints are stale
+            if (!moving && !(_out.face.held && _out.lipRatio <= 0)) {
+                // The lip measurement drops out on many frames (often on the pucker itself), so the two metrics
+                // alternate. Each is compared with its own resting baseline, and the smoothing and pucker counts run
+                // on that normalised value, so alternating metrics neither reset nor end a pucker.
+                bool use_lip   = _out.lipRatio > 0;
+                _out.lipMetric = use_lip;
+                _bs            = use_lip ? &_baseline_lip : &_baseline_kp;
+                float raw_m    = use_lip ? _out.lipRatio : _out.kpRatio;
+                float b_m      = baseline();
+                if (b_m > 0) {
+                    _recent_n.push_back(raw_m / b_m);
+                    while (_recent_n.size() > 5) {
+                        _recent_n.pop_front();
+                    }
+                } else {
+                    _recent_n.clear();
+                }
+                // Start: median of the last 3 (quick). Release: median of the last 5, so a pucker survives two
+                // wide readings in a row while it is held.
+                std::vector<float> m3(_recent_n.size() > 3 ? _recent_n.end() - 3 : _recent_n.begin(), _recent_n.end());
+                std::vector<float> m5(_recent_n.begin(), _recent_n.end());
+                std::sort(m3.begin(), m3.end());
+                std::sort(m5.begin(), m5.end());
+                _out.ratio = m3.empty() ? raw_m : m3[m3.size() / 2] * b_m;
+                _release_r = m5.empty() ? raw_m : m5[m5.size() / 2] * b_m;
+                _last_raw  = raw_m;
+                bool was_active = _pucker_active;
+                on_ratio(frame_ms, _out.ratio);
+                // Kiss photo frame: the last frame where the raw (unsmoothed) ratio still showed the pucker, so the
+                // photo is taken just before the pucker ends rather than after it
+                float raw = raw_m;
+                if (_pucker_active && (!was_active || raw < puckerFactor * _out.baseline)) {
+                    _out.photoFrameId = frame_id;
+                }
             }
         } else {
             _low_frames = 0;
             if (_pucker_active && frame_ms - _last_face_ms > faceLostMs) {
-                // Face gone for a while mid-pucker (e.g. hand over the mouth): end it where the face was last seen.
-                // A face missed for a frame or two while the pucker is held no longer ends it.
+                // Face gone mid-pucker: the release wasn't seen, so it doesn't count as a kiss
+                _pucker_too_long = true;
                 close_pucker(_last_face_ms);
             }
             if (frame_ms - _last_face_ms > faceLostMs) {
@@ -269,7 +318,10 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
     }
 
     // Decide a closed pucker once the late-smack window has passed
-    if (_pending_decision && nowMs >= _pucker_end_ms + smackLateMs) {
+    // Never decide in the same update that closed the pucker: the UI must get PuckerEnd first, because that is
+    // when it takes the photo frame. (The release is confirmed a few frames late, so the late-smack window
+    // has often already passed by then.)
+    if (_pending_decision && !_pucker_closed_evt && nowMs >= _pucker_end_ms + smackLateMs) {
         _pending_decision = false;
         uint32_t from     = _pucker_start_ms - smackWindowMs;
         uint32_t to       = _pucker_end_ms + smackLateMs;

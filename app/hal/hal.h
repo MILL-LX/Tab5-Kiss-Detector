@@ -189,6 +189,9 @@ public:
         // Lip extent measured from lip colour around the mouth keypoints (camera-frame px)
         bool lipValid = false;
         float lipW = 0, lipH = 0;
+        // No detection on this frame: the last face's keypoints were reused to measure the lips (the model often
+        // loses a puckered face for a few frames while the head hasn't moved)
+        bool held = false;
     };
     struct VisionData_t {
         std::mutex mutex;
@@ -225,6 +228,10 @@ public:
     // Copying full frames for holdKissFrame() costs ~60 ms each, so it only happens while the detector says a
     // pucker may be under way
     virtual void setKissFrameCapture(bool on)
+    {
+    }
+    // Keep this ring frame (the current photo candidate) from being overwritten; 0 = none
+    virtual void keepKissFrame(uint32_t frameId)
     {
     }
     virtual void saveKissFrame(const std::string& label)
@@ -268,6 +275,14 @@ public:
         return true;
     }
     virtual void setPrintStories(bool enable)
+    {
+    }
+    // Face detector confidence threshold, 0.1..0.9 (saved in NVS when save is true)
+    virtual float getFaceDetThreshold()
+    {
+        return 0.3f;
+    }
+    virtual void setFaceDetThreshold(float thr, bool save)
     {
     }
     // Name of the last photo written (empty if none), or an error note

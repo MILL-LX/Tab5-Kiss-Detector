@@ -59,7 +59,7 @@ void play_tone(int frequency, double durationSec)
             amp *= fade_factor;
         }
 
-        int16_t value     = static_cast<int16_t>(amp * sin(2.0 * M_PI * frequency * i / sample_rate));
+        int16_t value     = static_cast<int16_t>(amp * sinf(2.0f * (float)M_PI * frequency * i / sample_rate));
         buffer[i * 2]     = value;  // 左声道
         buffer[i * 2 + 1] = value;  // 右声道
     }
@@ -76,12 +76,20 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
     const int sample_rate      = 48000;
     const int samples_per_note = static_cast<int>(sample_rate * durationSec);
     const int fade_len         = 200;  // 每个音符结尾的淡出长度
-    const float amplitude      = 32767.0f / 5;
+    const float amplitude      = 32767.0f / 2;  // was / 5: too quiet to hear over a room
 
-    std::vector<int16_t> buffer;                             // 大 buffer 存放整首旋律
-    buffer.reserve(midiList.size() * samples_per_note * 2);  // 双声道预留空间
+    // Lead-in silence: the codec is reopened for every sound and the speaker needs a moment to come up; a short
+    // melody (0.2-0.4 s) was over before it was audible, while a 0.5 s beep could be heard
+    const int lead_in = sample_rate * 3 / 10;
+    std::vector<int16_t> buffer(lead_in * 2, 0);
+    buffer.reserve(lead_in * 2 + midiList.size() * samples_per_note * 2);
 
     for (int midiNote : midiList) {
+        // Single-precision maths, frequency worked out once per note: the ESP32-P4 FPU has no doubles, and a
+        // double pow() + sin() per sample took ~8 s for a two-note melody, freezing the UI after each kiss
+        const float step = midiNote >= 0 ? 2.0f * (float)M_PI * 440.0f * powf(2.0f, (midiNote - 69) / 12.0f) /
+                                               sample_rate
+                                         : 0.0f;
         for (int i = 0; i < samples_per_note; ++i) {
             float amp = amplitude;
 
@@ -93,8 +101,7 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
 
             int16_t sample = 0;
             if (midiNote >= 0) {
-                double freq = 440.0 * pow(2.0, (midiNote - 69) / 12.0);
-                sample      = static_cast<int16_t>(amp * sin(2.0 * M_PI * freq * i / sample_rate));
+                sample = static_cast<int16_t>(amp * sinf(step * i));
             }
 
             buffer.push_back(sample);  // 左声道

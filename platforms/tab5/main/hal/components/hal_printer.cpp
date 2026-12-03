@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
 #include <dirent.h>
 #include <esp_random.h>
 #include <nvs_flash.h>
@@ -123,6 +125,40 @@ void HalEsp32::setPrintStories(bool enable)
         nvs_close(h);
     }
     mclog::tagInfo(TAG, "print stories: {}", enable);
+}
+
+// Face detector confidence (lives here with the other "kiss" NVS settings); the inference task picks it up
+// between runs
+extern void kiss_face_threshold_apply(float thr);
+static int face_thr_pct = -1;
+
+float HalEsp32::getFaceDetThreshold()
+{
+    if (face_thr_pct < 0) {
+        uint8_t v = 30;  // default 0.30
+        nvs_handle_t h;
+        if (nvs_ready() && nvs_open("kiss", NVS_READONLY, &h) == ESP_OK) {
+            nvs_get_u8(h, "face_thr", &v);
+            nvs_close(h);
+        }
+        face_thr_pct = std::clamp((int)v, 10, 90);
+    }
+    return face_thr_pct / 100.0f;
+}
+
+void HalEsp32::setFaceDetThreshold(float thr, bool save)
+{
+    face_thr_pct = std::clamp((int)lroundf(thr * 100), 10, 90);
+    kiss_face_threshold_apply(face_thr_pct / 100.0f);
+    if (save) {
+        nvs_handle_t h;
+        if (nvs_ready() && nvs_open("kiss", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u8(h, "face_thr", (uint8_t)face_thr_pct);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        mclog::tagInfo(TAG, "face det threshold: {:.2f}", face_thr_pct / 100.0f);
+    }
 }
 
 // The printer's built-in font is ASCII-only here, so map UTF-8 to ASCII: accented Latin letters lose their

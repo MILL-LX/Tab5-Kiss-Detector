@@ -70,10 +70,14 @@ public:
     uint32_t smackLateMs      = 150;
     uint32_t cooldownMs       = 1000;
     uint32_t baselineWindowMs = 3000;
-    uint32_t faceLostMs       = 600;
-    // Release = this many consecutive raw frames back near the resting width. The lip measurement flickers
-    // during a held pucker, and a single wide reading was ending the pucker while it was still held.
+    uint32_t faceLostMs       = 600;  // after the HAL's own 800 ms hold
+    // Release = this many consecutive smoothed frames back near the resting width. The lip measurement flickers
+    // during a held pucker, and single wide readings were ending the pucker while it was still held.
     int releaseFrames         = 2;
+    // Face moving toward/away from the camera: eye distance changing by more than movingScale within
+    // movingWindowMs suspends detection
+    uint32_t movingWindowMs   = 500;
+    float movingScale         = 0.20f;
 
 private:
     struct Sample {
@@ -87,7 +91,7 @@ private:
     // Two mouth metrics, each with its own baseline: lip-colour width / eye distance (preferred) and
     // mouth-keypoint distance / eye distance (fallback when lips can't be segmented)
     std::deque<Sample> _baseline_lip, _baseline_kp;
-    std::deque<float> _recent_n;  // last 3 values / their metric's baseline, for a median-of-3
+    std::deque<float> _recent_n;  // last 5 values / their metric's baseline (median-of-3 and median-of-5)
     std::deque<Sample>* _bs = &_baseline_kp;
     std::deque<uint32_t> _smacks;      // smacks not yet used
     std::deque<uint32_t> _smack_seen;  // to de-dup HAL queue entries
@@ -102,9 +106,14 @@ private:
     bool _pucker_started_evt   = false;
     bool _pucker_closed_evt    = false;  // a valid pucker just ended
     float _last_raw            = 0;      // latest unsmoothed ratio
+    float _release_r           = 0;      // median of the last 5, for the release check
     int _recover_frames        = 0;      // consecutive raw frames back at the resting width
     uint32_t _recover_start_ms = 0;
-    uint32_t _last_rest_ms     = 0;  // last frame added to the baseline
+    uint32_t _last_rest_ms     = 0;
+    std::deque<Sample> _eye_hist;     // recent face sizes (smoothed box width)
+    std::deque<float> _box_recent;    // last 3 box widths, for a median-of-3
+    float _baseline_eye        = 0;   // face size the baselines were built at
+    bool _moving               = false;  // last frame added to the baseline
     uint32_t _cooldown_until   = 0;
 
     bool pick_face(const std::vector<hal::HalBase::FaceDet_t>& faces);

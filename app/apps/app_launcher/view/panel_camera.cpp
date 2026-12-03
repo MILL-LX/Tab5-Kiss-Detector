@@ -128,6 +128,8 @@ private:
     lv_obj_t* _btn_review     = nullptr;  // "Photos" (hidden in Kiss mode)
     lv_obj_t* _btn_stories    = nullptr;  // story printing on/off (shown only in Kiss mode)
     lv_obj_t* _btn_stories_label = nullptr;
+    lv_obj_t* _face_thr_box      = nullptr;  // face detection confidence slider (shown only in Kiss mode)
+    lv_obj_t* _face_thr_label    = nullptr;
     lv_obj_t* _review         = nullptr;  // full-screen photo viewer, created on demand
     lv_obj_t* _review_img     = nullptr;
     lv_obj_t* _review_label   = nullptr;
@@ -211,6 +213,22 @@ private:
         GetHAL()->setPrintStories(!GetHAL()->getPrintStories());
         static_cast<CameraWindow*>(lv_event_get_user_data(e))->update_stories_btn();
     }
+    static void on_face_thr_changed(lv_event_t* e)
+    {
+        auto* self   = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        auto* slider = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        float thr    = lv_slider_get_value(slider) / 100.0f;
+        // Live while dragging; saved to NVS only on release
+        GetHAL()->setFaceDetThreshold(thr, lv_event_get_code(e) == LV_EVENT_RELEASED);
+        self->update_face_thr_label(thr);
+    }
+    void update_face_thr_label(float thr)
+    {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "Face confidence: %.2f", thr);
+        lv_label_set_text(_face_thr_label, buf);
+    }
+
     void update_stories_btn()
     {
         bool on = GetHAL()->getPrintStories();
@@ -642,6 +660,33 @@ private:
         lv_obj_add_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
         update_stories_btn();
 
+        // Face detection confidence: lower finds more (and weaker) faces, higher rejects false faces
+        _face_thr_box = make_plain(screen);
+        lv_obj_set_size(_face_thr_box, 440, 96);
+        lv_obj_align(_face_thr_box, LV_ALIGN_BOTTOM_LEFT, 16, -16);
+        lv_obj_set_style_bg_color(_face_thr_box, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(_face_thr_box, LV_OPA_60, 0);
+        lv_obj_set_style_radius(_face_thr_box, 16, 0);
+        lv_obj_remove_flag(_face_thr_box, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(_face_thr_box, LV_OBJ_FLAG_CLICKABLE);
+        _face_thr_label = make_label(_face_thr_box, &lv_font_montserrat_20, 0xF4F3F3, "");
+        lv_obj_set_pos(_face_thr_label, 20, 10);
+        {
+            lv_obj_t* s = lv_slider_create(_face_thr_box);
+            lv_obj_set_size(s, 380, 20);
+            lv_obj_set_pos(s, 30, 54);
+            lv_slider_set_range(s, 10, 90);
+            float thr = GetHAL()->getFaceDetThreshold();
+            lv_slider_set_value(s, (int32_t)lroundf(thr * 100), LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(s, lv_color_hex(COLOR_KISS), LV_PART_INDICATOR);
+            lv_obj_set_style_bg_color(s, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+            lv_obj_set_ext_click_area(s, 20);
+            lv_obj_add_event_cb(s, on_face_thr_changed, LV_EVENT_VALUE_CHANGED, this);
+            lv_obj_add_event_cb(s, on_face_thr_changed, LV_EVENT_RELEASED, this);
+            update_face_thr_label(thr);
+        }
+        lv_obj_add_flag(_face_thr_box, LV_OBJ_FLAG_HIDDEN);
+
         // Photo review button, left of Set time
         _btn_review = lv_button_create(screen);
         lv_obj_set_size(_btn_review, 170, 56);
@@ -754,6 +799,7 @@ private:
             lv_obj_add_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(_face_thr_box, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
         } else {
             lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
@@ -768,6 +814,7 @@ private:
             lv_obj_remove_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(_face_thr_box, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
         }
     }
@@ -880,6 +927,7 @@ private:
         auto event   = _detector.update(now, GetHAL()->visionData, GetHAL()->audioEvents);
         auto& out    = _detector.output();
         GetHAL()->setKissFrameCapture(out.puckerLikely);
+        GetHAL()->keepKissFrame(out.photoFrameId);
 
         // Any new smack flashes the mic icon right away
         {
@@ -898,7 +946,8 @@ private:
                 _mic_lit_until = now + 1800;
                 _heart_start   = now;
                 _heart_big     = true;
-                audio::play_melody({72, 76, 79}, 0.12);  // rising C-E-G
+                GetHAL()->setSpeakerVolume(100);  // the default 60% was inaudible in a room
+                audio::play_melody({84, 88, 91}, 0.15);  // rising C-E-G, two octaves up: the speaker barely plays below ~600 Hz
                 GetHAL()->saveKissFrame("confirmed");
                 show_still(now);
                 print_kiss_ticket(true, out.confirmedCount + out.silentCount);
@@ -908,7 +957,8 @@ private:
                 _cam_lit_until = now + 1800;
                 _heart_start   = now;
                 _heart_big     = false;
-                audio::play_melody({64, 67}, 0.1);  // softer, lower two-note
+                GetHAL()->setSpeakerVolume(100);
+                audio::play_melody({88, 84}, 0.15);  // falling E-C, high enough for the small speaker
                 GetHAL()->saveKissFrame("silent");
                 show_still(now);
                 print_kiss_ticket(false, out.confirmedCount + out.silentCount);
