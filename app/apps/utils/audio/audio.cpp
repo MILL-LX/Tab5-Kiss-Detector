@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <hal/hal.h>
+#include <mooncake_log.h>
 
 static constexpr int SAMPLE_RATE = 48000;
 static constexpr double PI       = 3.14159265358979323846;
@@ -73,6 +74,7 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
         return;
     }
 
+    uint32_t t_start = GetHAL()->millis();
     const int sample_rate      = 48000;
     const int samples_per_note = static_cast<int>(sample_rate * durationSec);
     const int fade_len         = 200;  // 每个音符结尾的淡出长度
@@ -87,9 +89,19 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
     for (int midiNote : midiList) {
         // Single-precision maths, frequency worked out once per note: the ESP32-P4 FPU has no doubles, and a
         // double pow() + sin() per sample took ~8 s for a two-note melody, freezing the UI after each kiss
-        const float step = midiNote >= 0 ? 2.0f * (float)M_PI * 440.0f * powf(2.0f, (midiNote - 69) / 12.0f) /
-                                               sample_rate
-                                         : 0.0f;
+        // Phase accumulator over a 256-entry sine table: a sinf() per sample still took 2.5-3.8 s for a short
+        // melody on the UI thread (and stalled face detection with it)
+        static int16_t sine_table[256];
+        static bool table_ready = false;
+        if (!table_ready) {
+            for (int k = 0; k < 256; k++) {
+                sine_table[k] = (int16_t)(32767.0f * sinf(2.0f * (float)M_PI * k / 256.0f));
+            }
+            table_ready = true;
+        }
+        const float freq     = midiNote >= 0 ? 440.0f * powf(2.0f, (midiNote - 69) / 12.0f) : 0.0f;
+        const uint32_t dphase = (uint32_t)(freq / sample_rate * 4294967296.0f);
+        uint32_t phase        = 0;
         for (int i = 0; i < samples_per_note; ++i) {
             float amp = amplitude;
 
@@ -101,7 +113,8 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
 
             int16_t sample = 0;
             if (midiNote >= 0) {
-                sample = static_cast<int16_t>(amp * sinf(step * i));
+                sample = static_cast<int16_t>(amp / 32767.0f * sine_table[phase >> 24]);
+                phase += dphase;
             }
 
             buffer.push_back(sample);  // 左声道
@@ -109,7 +122,10 @@ void play_melody(const std::vector<int>& midiList, double durationSec = 0.1)
         }
     }
 
+    uint32_t t_gen = GetHAL()->millis();
     GetHAL()->audioPlay(buffer);
+    uint32_t t_play = GetHAL()->millis();
+    mclog::tagInfo("audio", "melody: generate {} ms, hand-off {} ms", t_gen - t_start, t_play - t_gen);
 }
 
 void play_tone_from_midi(int midi, double durationSec)
