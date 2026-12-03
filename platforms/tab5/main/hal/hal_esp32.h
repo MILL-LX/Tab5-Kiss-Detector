@@ -60,13 +60,17 @@ public:
     void setKissSensingEnable(bool enable) override;
     void captureKissFrame() override;
     void holdKissFrame(uint32_t frameId) override;
+    void setKissFrameCapture(bool on) override;
     void saveKissFrame(const std::string& label) override;
     std::string getLastKissPhoto() override;
     const uint8_t* getKissFrame() override;
     std::vector<std::string> listKissPhotos() override;
+    int deleteKissPhotos() override;
     const uint8_t* loadKissPhoto(const std::string& path, int& w, int& h) override;
     void printerWrite(const std::string& data) override;
     void printerWriteTicket(const std::string& head) override;
+    bool getPrintStories() override;
+    void setPrintStories(bool enable) override;
 
     void setSpeakerVolume(uint8_t volume) override;
     uint8_t getSpeakerVolume() override;

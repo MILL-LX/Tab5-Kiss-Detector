@@ -41,7 +41,8 @@ public:
         float fps         = 0;
         int confirmedCount = 0;
         int silentCount    = 0;
-        uint32_t photoFrameId = 0;  // last frame where the pucker was still seen (valid at PuckerEnd)
+        uint32_t photoFrameId = 0;
+        bool puckerLikely     = false;  // mouth narrower than resting, or pucker under way: keep frames for the photo  // last frame where the pucker was still seen (valid at PuckerEnd)
     };
 
     void reset();
@@ -63,10 +64,16 @@ public:
     float recoverFactor       = 0.94f;
     uint32_t minPuckerMs      = 250;  // single-frame dips (~135 ms) were firing false silent kisses
     uint32_t maxPuckerMs      = 4000;
-    uint32_t smackWindowMs    = 500;
+    uint32_t smackWindowMs    = 500;  // a smack this long before the pucker starts still confirms it
+    // Video decides: the kiss is declared when the pucker ends. Audio only labels it confirmed vs silent, and
+    // gets this short grace after the pucker end for a smack that is still being detected.
+    uint32_t smackLateMs      = 150;
     uint32_t cooldownMs       = 1000;
     uint32_t baselineWindowMs = 3000;
     uint32_t faceLostMs       = 600;
+    // Release = this many consecutive raw frames back near the resting width. The lip measurement flickers
+    // during a held pucker, and a single wide reading was ending the pucker while it was still held.
+    int releaseFrames         = 2;
 
 private:
     struct Sample {
@@ -80,7 +87,7 @@ private:
     // Two mouth metrics, each with its own baseline: lip-colour width / eye distance (preferred) and
     // mouth-keypoint distance / eye distance (fallback when lips can't be segmented)
     std::deque<Sample> _baseline_lip, _baseline_kp;
-    std::deque<float> _recent_lip, _recent_kp;  // last 3 raw values, for a median-of-3
+    std::deque<float> _recent_n;  // last 3 values / their metric's baseline, for a median-of-3
     std::deque<Sample>* _bs = &_baseline_kp;
     std::deque<uint32_t> _smacks;      // smacks not yet used
     std::deque<uint32_t> _smack_seen;  // to de-dup HAL queue entries
@@ -94,6 +101,10 @@ private:
     bool _pending_decision     = false;
     bool _pucker_started_evt   = false;
     bool _pucker_closed_evt    = false;  // a valid pucker just ended
+    float _last_raw            = 0;      // latest unsmoothed ratio
+    int _recover_frames        = 0;      // consecutive raw frames back at the resting width
+    uint32_t _recover_start_ms = 0;
+    uint32_t _last_rest_ms     = 0;  // last frame added to the baseline
     uint32_t _cooldown_until   = 0;
 
     bool pick_face(const std::vector<hal::HalBase::FaceDet_t>& faces);

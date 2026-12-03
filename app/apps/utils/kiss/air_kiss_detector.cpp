@@ -19,10 +19,10 @@ void AirKissDetector::reset()
     _out.silentCount    = silent;
     _baseline_lip.clear();
     _baseline_kp.clear();
-    _recent_lip.clear();
-    _recent_kp.clear();
+    _recent_n.clear();
     _smacks.clear();
     _low_frames       = 0;
+    _recover_frames   = 0;
     _pucker_active    = false;
     _pucker_too_long  = false;
     _pending_decision = false;
@@ -109,6 +109,7 @@ void AirKissDetector::close_pucker(uint32_t t)
     _pucker_active   = false;
     _pucker_too_long = false;
     _low_frames      = 0;
+    _recover_frames  = 0;
     if (valid) {
         _pending_decision  = true;
         _pucker_end_ms     = t;
@@ -144,8 +145,17 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
         if (t - _pucker_start_ms > maxPuckerMs) {
             _pucker_too_long = true;
         }
-        if (r >= recoverFactor * b) {
-            close_pucker(t);
+        // Released when the raw width has been back near rest for releaseFrames frames in a row; the kiss
+        // time is the first of those frames
+        if (_last_raw >= recoverFactor * b) {
+            if (_recover_frames++ == 0) {
+                _recover_start_ms = t;
+            }
+            if (_recover_frames >= releaseFrames) {
+                close_pucker(_recover_start_ms);
+            }
+        } else {
+            _recover_frames = 0;
         }
         return;
     }
@@ -160,14 +170,20 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
             _pucker_too_long = false;
             _pucker_start_ms = _first_low_ms;
             _pucker_started_evt = true;
+            _recover_frames     = 0;
             mclog::tagInfo(_tag, "pucker start: r {:.3f}, baseline {:.3f}", r, b);
         }
         return;
     }
 
     _low_frames = 0;
-    if (!low) {
+    // Only resting frames update the baseline. Frames part-way into a pucker (between the recover and pucker
+    // thresholds) used to be added too, which dragged the baseline down as the lips closed and delayed the
+    // pucker start until it had been held for a while. If nothing has counted as resting for 2 s, the rest
+    // position has really moved, so accept the frame anyway.
+    if (r >= recoverFactor * b || t - _last_rest_ms > 2000) {
         _bs->push_back({t, r});
+        _last_rest_ms = t;
     }
 }
 
@@ -210,33 +226,40 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
         if (pick_face(faces)) {
             _out.hasFace  = true;
             _last_face_ms = frame_ms;
-            bool use_lip  = _out.lipRatio > 0;
-            if (use_lip != _out.lipMetric) {
-                _low_frames = 0;  // metric switched: don't mix low-frame counts
-            }
+            // The lip measurement drops out on many frames (often on the pucker itself), so the two metrics
+            // alternate. Each is compared with its own resting baseline, and the smoothing and pucker counts run
+            // on that normalised value, so alternating metrics neither reset nor end a pucker.
+            bool use_lip   = _out.lipRatio > 0;
             _out.lipMetric = use_lip;
-            auto& recent   = use_lip ? _recent_lip : _recent_kp;
             _bs            = use_lip ? &_baseline_lip : &_baseline_kp;
-            recent.push_back(use_lip ? _out.lipRatio : _out.kpRatio);
-            while (recent.size() > 3) {
-                recent.pop_front();
+            float raw_m    = use_lip ? _out.lipRatio : _out.kpRatio;
+            float b_m      = baseline();
+            if (b_m > 0) {
+                _recent_n.push_back(raw_m / b_m);
+                while (_recent_n.size() > 3) {
+                    _recent_n.pop_front();
+                }
+            } else {
+                _recent_n.clear();
             }
-            std::vector<float> m(recent.begin(), recent.end());
+            std::vector<float> m(_recent_n.begin(), _recent_n.end());
             std::sort(m.begin(), m.end());
-            _out.ratio = m[m.size() / 2];
+            _out.ratio = m.empty() ? raw_m : m[m.size() / 2] * b_m;
+            _last_raw  = raw_m;
             bool was_active = _pucker_active;
             on_ratio(frame_ms, _out.ratio);
             // Kiss photo frame: the last frame where the raw (unsmoothed) ratio still showed the pucker, so the
             // photo is taken just before the pucker ends rather than after it
-            float raw = recent.back();
+            float raw = raw_m;
             if (_pucker_active && (!was_active || raw < puckerFactor * _out.baseline)) {
                 _out.photoFrameId = frame_id;
             }
         } else {
             _low_frames = 0;
-            if (_pucker_active) {
-                // Face lost mid-pucker (e.g. hand over the mouth): let it close the window
-                close_pucker(frame_ms);
+            if (_pucker_active && frame_ms - _last_face_ms > faceLostMs) {
+                // Face gone for a while mid-pucker (e.g. hand over the mouth): end it where the face was last seen.
+                // A face missed for a frame or two while the pucker is held no longer ends it.
+                close_pucker(_last_face_ms);
             }
             if (frame_ms - _last_face_ms > faceLostMs) {
                 _out.hasFace     = false;
@@ -246,10 +269,10 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
     }
 
     // Decide a closed pucker once the late-smack window has passed
-    if (_pending_decision && nowMs >= _pucker_end_ms + smackWindowMs) {
+    if (_pending_decision && nowMs >= _pucker_end_ms + smackLateMs) {
         _pending_decision = false;
         uint32_t from     = _pucker_start_ms - smackWindowMs;
-        uint32_t to       = _pucker_end_ms + smackWindowMs;
+        uint32_t to       = _pucker_end_ms + smackLateMs;
         bool heard        = false;
         for (auto it = _smacks.begin(); it != _smacks.end();) {
             if (*it >= from && *it <= to) {
@@ -299,6 +322,8 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
             mclog::tagInfo(_tag, "smack only");
         }
     }
+
+    _out.puckerLikely = _pucker_active || (_out.hasFace && _out.baseline > 0 && _out.ratio < recoverFactor * _out.baseline);
 
     // State
     if (nowMs < _cooldown_until) {

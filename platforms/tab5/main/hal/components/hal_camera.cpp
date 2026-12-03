@@ -39,6 +39,7 @@
 #include "human_face_detect.hpp"
 #include "driver/jpeg_encode.h"
 #include "driver/jpeg_decode.h"
+#include "esp_cache.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <ctime>
@@ -250,6 +251,7 @@ static uint8_t* ring_buf[RING_N] = {};
 static uint32_t ring_id[RING_N]  = {};
 static std::mutex ring_mutex;
 static bool ring_ok = false;
+static std::atomic<bool> ring_armed{false};  // copy frames into the ring only while a pucker may be happening
 
 extern void kiss_mic_listener_set_enable(bool enable);
 
@@ -369,6 +371,10 @@ static void face_inference_task(void* arg)
 {
     mclog::tagInfo(TAG, "face inference task start");
     HumanFaceDetect* detector = new HumanFaceDetect();
+    // Default 0.5 confidence lost the face on most frames, often while puckering or with a hand near the
+    // mouth; accept weaker detections in both stages (the largest face is still the one tracked)
+    detector->set_score_thr(0.3f, 0);
+    detector->set_score_thr(0.3f, 1);
     uint32_t fps_window_start = 0;
     int fps_count             = 0;
     bool logged_kp_order      = false;
@@ -671,6 +677,11 @@ void HalEsp32::captureKissFrame()
     snap_requested = true;
 }
 
+void HalEsp32::setKissFrameCapture(bool on)
+{
+    ring_armed = on;
+}
+
 void HalEsp32::holdKissFrame(uint32_t frameId)
 {
     if (snap_saving) {
@@ -687,7 +698,16 @@ void HalEsp32::holdKissFrame(uint32_t frameId)
         std::lock_guard<std::mutex> lock(ring_mutex);
         for (int i = 0; ring_ok && i < RING_N; i++) {
             if (ring_id[i] == frameId && frameId != 0) {
-                memcpy(snap_buf, ring_buf[i], SNAP_SIZE);
+                // Mirror while copying, to match the preview and the other photos
+                const uint16_t* src = (const uint16_t*)ring_buf[i];
+                uint16_t* dst       = (uint16_t*)snap_buf;
+                for (int y = 0; y < CAMERA_HEIGHT; y++) {
+                    const uint16_t* s = src + y * CAMERA_WIDTH;
+                    uint16_t* d       = dst + y * CAMERA_WIDTH + CAMERA_WIDTH - 1;
+                    for (int x = 0; x < CAMERA_WIDTH; x++) {
+                        *d-- = *s++;
+                    }
+                }
                 snap_ready = true;
                 snap_taken = true;
                 ESP_LOGI(TAG, "kiss photo: frame %lu (latest %lu)", (unsigned long)frameId,
@@ -776,6 +796,20 @@ static void review_buffers_free()
     in_buf  = nullptr;
     out_buf = nullptr;
     in_cap = out_cap = 0;
+}
+
+int HalEsp32::deleteKissPhotos()
+{
+    int n = 0;
+    for (auto& path : listKissPhotos()) {
+        if (unlink(path.c_str()) == 0) {
+            n++;
+        } else {
+            ESP_LOGE(TAG, "delete failed: %s", path.c_str());
+        }
+    }
+    ESP_LOGI(TAG, "deleted %d photos", n);
+    return n;
 }
 
 const uint8_t* HalEsp32::loadKissPhoto(const std::string& path, int& w, int& h)
@@ -956,14 +990,19 @@ void app_camera_display(void* arg)
 
     int task_control       = 0;
     uint32_t frame_counter = 0;
+    // Loop timing breakdown (ms, summed over the 5 s log window)
+    uint32_t tm_dq = 0, tm_sense = 0, tm_prev = 0, tm_rest = 0, n_prev = 0;
     while (1) {
         memset(&buf, 0, sizeof(buf));
         buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = MEMORY_TYPE;
+        uint32_t t_a = esp_timer_get_time() / 1000;
         if (ioctl(camera->fd, VIDIOC_DQBUF, &buf) != 0) {
             ESP_LOGE(TAG, "failed to receive video frame");
             break;
         }
+        uint32_t t_b = esp_timer_get_time() / 1000;
+        tm_dq += t_b - t_a;
 
         ppa_srm_oper_config_t srm_config = {.in             = {.buffer         = camera->buffer[buf.index],
                                                                .pic_w          = 1280,
@@ -1009,9 +1048,13 @@ void app_camera_display(void* arg)
             cam_fps_n++;
             if (cam_fps_t0 == 0) cam_fps_t0 = t;
             if (t - cam_fps_t0 >= 5000) {
-                ESP_LOGI(TAG, "camera loop %.1f fps", cam_fps_n * 1000.0f / (t - cam_fps_t0));
+                ESP_LOGI(TAG, "camera loop %.1f fps (per frame: wait %lu, sensing %lu, preview %lu, rest %lu ms; preview drawn %lu/%lu)",
+                         cam_fps_n * 1000.0f / (t - cam_fps_t0), (unsigned long)(tm_dq / cam_fps_n),
+                         (unsigned long)(tm_sense / cam_fps_n), (unsigned long)(tm_prev / cam_fps_n),
+                         (unsigned long)(tm_rest / cam_fps_n), (unsigned long)n_prev, (unsigned long)cam_fps_n);
                 cam_fps_t0 = t;
                 cam_fps_n  = 0;
+                tm_dq = tm_sense = tm_prev = tm_rest = n_prev = 0;
             }
         }
         if (kiss_sensing_enabled && det_buf != nullptr && (frame_counter % DET_FRAME_EVERY) == 0 && !det_buf_busy) {
@@ -1042,12 +1085,14 @@ void app_camera_display(void* arg)
                 uint32_t seq = det_seq + 1;
                 {
                     std::lock_guard<std::mutex> lock(ring_mutex);
-                    if (ring_ok) {
-                    int slot                         = seq % RING_N;
-                    ppa_srm_oper_config_t ring_config = srm_config;  // full size, mirrored like the preview
-                    ring_config.out.buffer           = ring_buf[slot];
-                    ring_config.out.buffer_size      = SNAP_SIZE;
-                    ring_id[slot] = ppa_do_scale_rotate_mirror(ppa_srm_handle, &ring_config) == ESP_OK ? seq : 0;
+                    if (ring_ok && ring_armed) {
+                    // Plain CPU copy of the raw (unmirrored) frame: a PPA mirror-copy of a full frame took ~60 ms
+                    // here and halved the camera loop. The mirror is done once, when a frame becomes the photo.
+                    int slot = seq % RING_N;
+                    esp_cache_msync(camera->buffer[buf.index], RING_FRAME_SIZE,
+                                    ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+                    memcpy(ring_buf[slot], camera->buffer[buf.index], RING_FRAME_SIZE);
+                    ring_id[slot] = seq;
                     }
                 }
                 det_seq        = seq;
@@ -1057,6 +1102,8 @@ void app_camera_display(void* arg)
             }
         }
 
+        uint32_t t_c = esp_timer_get_time() / 1000;
+        tm_sense += t_c - t_b;
         // Preview: in kiss mode don't wait for LVGL (a full-screen render takes ~200 ms); skip the preview
         // update if the display is busy so face detection keeps getting frames. The PPA write happens under
         // the display lock so LVGL never renders a half-written frame.
@@ -1075,7 +1122,10 @@ void app_camera_display(void* arg)
                                      LV_COLOR_FORMAT_RGB565);
             }
             bsp_display_unlock();
+            n_prev++;
         }
+        uint32_t t_d = esp_timer_get_time() / 1000;
+        tm_prev += t_d - t_c;
 
         if (ioctl(camera->fd, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "failed to free video frame");
@@ -1095,6 +1145,7 @@ void app_camera_display(void* arg)
         }
 
         vTaskDelay(pdMS_TO_TICKS(kiss_sensing_enabled ? 2 : 10));
+        tm_rest += esp_timer_get_time() / 1000 - t_d;
     }
 
     ESP_LOGI(TAG, "task exit");

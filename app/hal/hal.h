@@ -222,6 +222,11 @@ public:
     {
         captureKissFrame();
     }
+    // Copying full frames for holdKissFrame() costs ~60 ms each, so it only happens while the detector says a
+    // pucker may be under way
+    virtual void setKissFrameCapture(bool on)
+    {
+    }
     virtual void saveKissFrame(const std::string& label)
     {
     }
@@ -246,11 +251,24 @@ public:
     {
         return {};
     }
+    // Delete every kiss photo; returns how many were deleted
+    virtual int deleteKissPhotos()
+    {
+        return 0;
+    }
     // Decode a photo to RGB565 (hardware JPEG decoder). Returns a buffer owned by the HAL, reused on the next
     // call, or nullptr on failure.
     virtual const uint8_t* loadKissPhoto(const std::string& path, int& w, int& h)
     {
         return nullptr;
+    }
+    // Whether kiss tickets include a random story (saved in NVS, survives power cycles)
+    virtual bool getPrintStories()
+    {
+        return true;
+    }
+    virtual void setPrintStories(bool enable)
+    {
     }
     // Name of the last photo written (empty if none), or an error note
     virtual std::string getLastKissPhoto()

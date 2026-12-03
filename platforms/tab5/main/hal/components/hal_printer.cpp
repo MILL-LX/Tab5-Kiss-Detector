@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <dirent.h>
 #include <esp_random.h>
+#include <nvs_flash.h>
+#include <nvs.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -78,6 +81,49 @@ void HalEsp32::printerWrite(const std::string& data)
 bool kiss_sd_mount();  // hal_camera.cpp
 
 static QueueHandle_t ticket_queue = nullptr;  // holds std::string* (ticket head)
+
+// Story printing on/off, kept in NVS ("kiss" namespace, key "stories") so it survives power cycles
+static std::atomic<int> print_stories{-1};  // -1 = not loaded yet
+
+static bool nvs_ready()
+{
+    static bool ready = false;
+    if (!ready) {
+        esp_err_t err = nvs_flash_init();
+        if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            nvs_flash_erase();
+            err = nvs_flash_init();
+        }
+        ready = (err == ESP_OK);
+    }
+    return ready;
+}
+
+bool HalEsp32::getPrintStories()
+{
+    if (print_stories < 0) {
+        uint8_t v = 1;  // default: on
+        nvs_handle_t h;
+        if (nvs_ready() && nvs_open("kiss", NVS_READONLY, &h) == ESP_OK) {
+            nvs_get_u8(h, "stories", &v);
+            nvs_close(h);
+        }
+        print_stories = v ? 1 : 0;
+    }
+    return print_stories == 1;
+}
+
+void HalEsp32::setPrintStories(bool enable)
+{
+    print_stories = enable ? 1 : 0;
+    nvs_handle_t h;
+    if (nvs_ready() && nvs_open("kiss", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "stories", enable ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    mclog::tagInfo(TAG, "print stories: {}", enable);
+}
 
 // The printer's built-in font is ASCII-only here, so map UTF-8 to ASCII: accented Latin letters lose their
 // accents (Portuguese stays readable: "coração" -> "coracao"), common punctuation becomes its ASCII twin,
@@ -201,7 +247,7 @@ static void ticket_task(void* arg)
         if (xQueueReceive(ticket_queue, &head, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        std::string story = to_printable(random_story());
+        std::string story = print_stories == 0 ? "" : to_printable(random_story());
         {
             std::lock_guard<std::mutex> lock(printer_mutex);
             if (printer_init()) {

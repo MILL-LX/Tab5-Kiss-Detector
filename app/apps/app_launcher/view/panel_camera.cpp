@@ -93,6 +93,7 @@ public:
             GetHAL()->startCameraCapture(_camera_canvas->get());
             _is_camera_opened = true;
             _camera_canvas->setOpa(255);
+            _label_msg->setText("");  // the preview covers it full screen, but not the small Kiss mode view
             create_kiss_ui();
         }
 
@@ -122,15 +123,19 @@ private:
     lv_image_dsc_t _still_dsc = {};
     uint8_t* _still_buf       = nullptr;
     uint32_t _still_until     = 0;
-    lv_obj_t* _prompt         = nullptr;  // "Blow a kiss" when no photo is showing
+    lv_obj_t* _prompt         = nullptr;  // "Blow a kiss" while a face is seen and no photo is showing
     lv_obj_t* _btn_time       = nullptr;  // "Set time" (hidden in Kiss mode)
     lv_obj_t* _btn_review     = nullptr;  // "Photos" (hidden in Kiss mode)
+    lv_obj_t* _btn_stories    = nullptr;  // story printing on/off (shown only in Kiss mode)
+    lv_obj_t* _btn_stories_label = nullptr;
     lv_obj_t* _review         = nullptr;  // full-screen photo viewer, created on demand
     lv_obj_t* _review_img     = nullptr;
     lv_obj_t* _review_label   = nullptr;
     lv_obj_t* _review_msg     = nullptr;
     lv_obj_t* _review_prev    = nullptr;
     lv_obj_t* _review_next    = nullptr;
+    lv_obj_t* _review_delete  = nullptr;  // "Delete all" button
+    lv_obj_t* _review_confirm = nullptr;  // "Delete all N photos?" dialog
     lv_image_dsc_t _review_dsc = {};
     std::vector<std::string> _review_files;
     int _review_idx = 0;
@@ -201,6 +206,18 @@ private:
         self->set_kiss_mode(!self->_kiss_mode);
     }
 
+    static void on_stories_btn_clicked(lv_event_t* e)
+    {
+        GetHAL()->setPrintStories(!GetHAL()->getPrintStories());
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->update_stories_btn();
+    }
+    void update_stories_btn()
+    {
+        bool on = GetHAL()->getPrintStories();
+        lv_label_set_text(_btn_stories_label, on ? LV_SYMBOL_FILE "  Stories: ON" : LV_SYMBOL_FILE "  Stories: OFF");
+        lv_obj_set_style_bg_color(_btn_stories, lv_color_hex(on ? COLOR_KISS : 0x383838), 0);
+    }
+
     /* ------------------------------ Photo review ------------------------------ */
     static void on_review_btn_clicked(lv_event_t* e)
     {
@@ -220,6 +237,72 @@ private:
         auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
         self->show_review_photo(self->_review_idx + 1);
     }
+    static void on_review_delete(lv_event_t* e)
+    {
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->open_delete_confirm();
+    }
+    static void on_review_delete_cancel(lv_event_t* e)
+    {
+        auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        if (self->_review_confirm) {
+            lv_obj_delete_async(self->_review_confirm);
+            self->_review_confirm = nullptr;
+        }
+    }
+    static void on_review_delete_yes(lv_event_t* e)
+    {
+        // Deferred: delete_all_photos() removes the button whose click is being handled
+        lv_async_call([](void* self) { static_cast<CameraWindow*>(self)->delete_all_photos(); },
+                      lv_event_get_user_data(e));
+    }
+    static void on_review_done_timer(lv_timer_t* t)
+    {
+        static_cast<CameraWindow*>(lv_timer_get_user_data(t))->close_review();
+    }
+
+    // Deleting can't be undone and anyone can tap the kiosk, so ask once before deleting
+    void open_delete_confirm()
+    {
+        if (_review == nullptr || _review_confirm || _review_files.empty()) {
+            return;
+        }
+        _review_confirm = lv_obj_create(_review);
+        lv_obj_set_size(_review_confirm, 620, 280);
+        lv_obj_center(_review_confirm);
+        lv_obj_remove_flag(_review_confirm, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(_review_confirm, lv_color_hex(0x1C1C1C), 0);
+        lv_obj_set_style_border_width(_review_confirm, 0, 0);
+        lv_obj_set_style_radius(_review_confirm, 24, 0);
+        char text[64];
+        snprintf(text, sizeof(text), "Delete all %d photos?", (int)_review_files.size());
+        lv_obj_t* l = make_label(_review_confirm, &lv_font_montserrat_32, 0xFFFFFF, text);
+        lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 24);
+        l = make_label(_review_confirm, &lv_font_montserrat_20, 0xAAAAAA, "This can't be undone.");
+        lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 80);
+        lv_obj_t* cancel = make_panel_btn(_review_confirm, "Cancel", 0x383838, on_review_delete_cancel);
+        lv_obj_align(cancel, LV_ALIGN_BOTTOM_MID, -110, -16);
+        lv_obj_t* del = make_panel_btn(_review_confirm, "Delete", 0xD03030, on_review_delete_yes);
+        lv_obj_align(del, LV_ALIGN_BOTTOM_MID, 110, -16);
+    }
+
+    void delete_all_photos()
+    {
+        if (_review == nullptr) {
+            return;
+        }
+        int n = GetHAL()->deleteKissPhotos();
+        // Clear the viewer down to a message, then go back to the camera
+        lv_obj_clean(_review);
+        _review_img = _review_label = _review_prev = _review_next = _review_delete = _review_confirm = nullptr;
+        _review_files.clear();
+        char text[48];
+        snprintf(text, sizeof(text), n > 0 ? "Photos deleted" : "No photos deleted");
+        _review_msg = make_label(_review, &lv_font_montserrat_44, 0xFFFFFF, text);
+        lv_obj_center(_review_msg);
+        lv_timer_t* t = lv_timer_create(on_review_done_timer, 1500, this);
+        lv_timer_set_repeat_count(t, 1);
+    }
+
     static void on_review_gesture(lv_event_t* e)
     {
         auto* self    = static_cast<CameraWindow*>(lv_event_get_user_data(e));
@@ -292,10 +375,20 @@ private:
         lv_obj_add_state(_review_prev, LV_STATE_DISABLED);
         lv_obj_add_state(_review_next, LV_STATE_DISABLED);
 
+        _review_delete = make_round_btn(_review, LV_SYMBOL_TRASH "  Delete all", 240, on_review_delete);
+        lv_obj_set_style_bg_color(_review_delete, lv_color_hex(0xD03030), 0);
+        lv_obj_set_style_bg_opa(_review_delete, LV_OPA_70, 0);
+        lv_obj_align(_review_delete, LV_ALIGN_BOTTOM_MID, 0, -16);
+
         _review_files = GetHAL()->listKissPhotos();
         if (_review_files.empty()) {
-            lv_label_set_text(_review_msg, "No photos on the SD card yet");
-            lv_obj_add_flag(_review_label, LV_OBJ_FLAG_HIDDEN);
+            // Nothing to review: say so, then go back to the camera on its own
+            lv_obj_clean(_review);
+            _review_img = _review_label = _review_prev = _review_next = _review_delete = nullptr;
+            _review_msg = make_label(_review, &lv_font_montserrat_44, 0xFFFFFF, "No saved photos");
+            lv_obj_center(_review_msg);
+            lv_timer_t* t = lv_timer_create(on_review_done_timer, 1500, this);
+            lv_timer_set_repeat_count(t, 1);
             return;
         }
         show_review_photo(0);  // oldest first: start at the oldest, swipe left / > for newer
@@ -358,8 +451,10 @@ private:
         _review_img   = nullptr;
         _review_label = nullptr;
         _review_msg   = nullptr;
-        _review_prev  = nullptr;
-        _review_next  = nullptr;
+        _review_prev    = nullptr;
+        _review_next    = nullptr;
+        _review_delete  = nullptr;
+        _review_confirm = nullptr;
         _review_files.clear();
         _review_idx = 0;
         _camera_canvas->removeFlag(LV_OBJ_FLAG_HIDDEN);
@@ -512,6 +607,7 @@ private:
 
         _prompt = make_label(_kiss_layer, &lv_font_montserrat_44, 0xF4F3F3, "Blow a kiss at the camera!");
         lv_obj_align(_prompt, LV_ALIGN_CENTER, 0, 120);
+        lv_obj_add_flag(_prompt, LV_OBJ_FLAG_HIDDEN);
 
         // Toggle button (always visible)
         _btn_kiss = lv_button_create(screen);
@@ -533,6 +629,18 @@ private:
         lv_obj_set_style_shadow_width(_btn_time, 0, 0);
         lv_obj_add_event_cb(_btn_time, on_time_btn_clicked, LV_EVENT_CLICKED, this);
         lv_obj_center(make_label(_btn_time, &lv_font_montserrat_20, 0xF4F3F3, "Set time"));
+
+        // Story printing toggle (Kiss mode only), where Set time sits otherwise
+        _btn_stories = lv_button_create(screen);
+        lv_obj_set_size(_btn_stories, 220, 56);
+        lv_obj_align(_btn_stories, LV_ALIGN_BOTTOM_RIGHT, -16 - 190 - 16, -16);
+        lv_obj_set_style_radius(_btn_stories, 28, 0);
+        lv_obj_set_style_shadow_width(_btn_stories, 0, 0);
+        lv_obj_add_event_cb(_btn_stories, on_stories_btn_clicked, LV_EVENT_CLICKED, this);
+        _btn_stories_label = make_label(_btn_stories, &lv_font_montserrat_20, 0xF4F3F3, "");
+        lv_obj_center(_btn_stories_label);
+        lv_obj_add_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
+        update_stories_btn();
 
         // Photo review button, left of Set time
         _btn_review = lv_button_create(screen);
@@ -640,24 +748,12 @@ private:
             // Small live preview in the corner; kiss photos are shown big
             update_camera_canvas();
             hide_still();
-            // Test ticket: checks printer wiring and baud without needing a kiss. Plain text first, so it
-            // prints even if the printer ignores the ESC commands
-            {
-                char stamp[32] = "";
-                time_t now_t   = time(nullptr);
-                struct tm tm_now;
-                localtime_r(&now_t, &tm_now);
-                strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
-                std::string t = "Kiss detector ready\n";
-                t += stamp;
-                t += "\n\n\n\n";
-                GetHAL()->printerWrite(t);
-            }
             lv_obj_remove_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(_btn_kiss_label, "Kiss mode: ON");
             close_time_panel();
             lv_obj_add_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
         } else {
             lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
@@ -671,6 +767,7 @@ private:
             lv_label_set_text(_btn_kiss_label, "Kiss mode");
             lv_obj_remove_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(_btn_stories, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
         }
     }
@@ -708,7 +805,7 @@ private:
         lv_image_set_src(_still, &_still_dsc);
         lv_obj_invalidate(_still);
         lv_obj_remove_flag(_still, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(_prompt, LV_OBJ_FLAG_HIDDEN);
+        set_visible(_prompt, false);
         _still_until = now + STILL_MS;
     }
 
@@ -716,7 +813,6 @@ private:
     {
         _still_until = 0;
         if (_still) lv_obj_add_flag(_still, LV_OBJ_FLAG_HIDDEN);
-        if (_prompt) lv_obj_remove_flag(_prompt, LV_OBJ_FLAG_HIDDEN);
     }
 
     void show_banner(const char* text, uint32_t color, const lv_font_t* font, uint32_t now)
@@ -783,6 +879,7 @@ private:
         uint32_t now = GetHAL()->millis();
         auto event   = _detector.update(now, GetHAL()->visionData, GetHAL()->audioEvents);
         auto& out    = _detector.output();
+        GetHAL()->setKissFrameCapture(out.puckerLikely);
 
         // Any new smack flashes the mic icon right away
         {
@@ -825,7 +922,7 @@ private:
                 GetHAL()->holdKissFrame(out.photoFrameId);
                 break;
             case kiss::AirKissDetector::Event::SmackOnly:
-                show_banner("Smack heard", 0xBBBBBB, &lv_font_montserrat_28, now);
+                // Audio alone never counts as a kiss: just flash the mic icon
                 _mic_lit_until = now + 1200;
                 break;
             default:
@@ -856,6 +953,8 @@ private:
             set_visible(_mouth_dot[0], false);
             set_visible(_mouth_dot[1], false);
         }
+        // The prompt shows only while a face is in view, and not over a kiss photo
+        if (_prompt) set_visible(_prompt, out.hasFace && _still_until == 0);
 
         // Meters
         lv_bar_set_value(_bar_pucker, (int32_t)(out.puckerLevel * 100), LV_ANIM_OFF);
