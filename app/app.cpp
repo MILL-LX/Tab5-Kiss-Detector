@@ -26,7 +26,8 @@ void app::Init(InitCallback_t callback)
 
     GetMooncake();
 
-    on_startup_anim();
+    // Startup logo animation skipped: boot straight to the camera feed
+    // on_startup_anim();
     on_install_apps();
 }
 

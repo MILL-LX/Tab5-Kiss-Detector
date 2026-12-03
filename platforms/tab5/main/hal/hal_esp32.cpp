@@ -15,6 +15,8 @@ extern "C" {
 #include <freertos/task.h>
 #include <bsp/m5stack_tab5.h>
 #include <lv_demos.h>
+#include <driver/usb_serial_jtag.h>
+#include <driver/usb_serial_jtag_vfs.h>
 
 extern esp_lcd_touch_handle_t _lcd_touch_handle;
 
@@ -87,7 +89,7 @@ void HalEsp32::init()
     rx8130.initBat();
     clearRtcIrq();
     update_system_time();
-    fix_rtc_if_invalid();
+    start_time_command();
 
     mclog::tagInfo(_tag, "display init");
     bsp_reset_tp();
@@ -259,32 +261,42 @@ void HalEsp32::setRtcTime(tm time)
     update_system_time();
 }
 
-// If the RTC is clearly wrong (before this firmware was built, or more than a year after), set it to the build
-// time. Kiss photos are named by timestamp, so a sane clock matters. Build time is the host's local time.
-void HalEsp32::fix_rtc_if_invalid()
+// USB serial command to set the RTC from a computer: send "SETTIME YYYY-MM-DD HH:MM:SS\n"
+static void time_command_task(void* arg)
 {
-    static const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    char mon[4]               = {0};
-    int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
-    sscanf(__DATE__, "%3s %d %d", mon, &day, &year);
-    sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
-    const char* p = strstr(months, mon);
-    if (p == nullptr || year < 2024) {
+    auto* hal = static_cast<HalEsp32*>(arg);
+    std::string line;
+    uint8_t buf[64];
+    while (1) {
+        int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), portMAX_DELAY);
+        for (int i = 0; i < n; i++) {
+            char c = (char)buf[i];
+            if (c != '\n' && c != '\r') {
+                if (line.size() < 64) line.push_back(c);
+                continue;
+            }
+            tm t = {};
+            if (sscanf(line.c_str(), "SETTIME %d-%d-%d %d:%d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour,
+                       &t.tm_min, &t.tm_sec) == 6) {
+                t.tm_year -= 1900;
+                t.tm_mon -= 1;
+                hal->setRtcTime(t);
+                mclog::tagInfo(_tag, "SETTIME ok");
+            }
+            line.clear();
+        }
+    }
+}
+
+void HalEsp32::start_time_command()
+{
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+        mclog::tagError(_tag, "usb serial driver install failed");
         return;
     }
-    struct tm build = {};
-    build.tm_year   = year - 1900;
-    build.tm_mon    = (p - months) / 3;
-    build.tm_mday   = day;
-    build.tm_hour   = hh;
-    build.tm_min    = mm;
-    build.tm_sec    = ss;
-    time_t build_t  = mktime(&build);
-    time_t now_t    = time(nullptr);
-    if (now_t < build_t || now_t > build_t + 366 * 24 * 3600) {
-        mclog::tagWarn(_tag, "rtc time looks invalid, setting it to firmware build time");
-        setRtcTime(build);
-    }
+    usb_serial_jtag_vfs_use_driver();  // keep logs working through the driver
+    xTaskCreate(time_command_task, "time_cmd", 4096, this, 2, nullptr);
 }
 
 void HalEsp32::update_system_time()

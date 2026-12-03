@@ -23,7 +23,7 @@ using namespace smooth_ui_toolkit::lvgl_cpp;
 static const std::string _tag = "panel-camera";
 
 static const ui::Window::KeyFrame_t _kf_camera_close = {598, 0, 74, 74, 0};
-static const ui::Window::KeyFrame_t _kf_camera_open  = {141, 0, 800, 480, 255};
+static const ui::Window::KeyFrame_t _kf_camera_open  = {0, 0, 1280, 720, 255};  // full screen
 
 class CameraWindow : public ui::Window {
 public:
@@ -31,10 +31,14 @@ public:
     {
         config.kfClosed = _kf_camera_close;
         config.kfOpened = _kf_camera_open;
+        // Kiosk: the camera view is the whole app, so there's no way to close it
+        config.closeBtn     = false;
+        config.clickBgClose = false;
     }
 
     void close(bool teleport = false, bool triggerCallback = true) override
     {
+        return;  // kiosk: never close the camera view
         if (!_is_camera_opened) {
             ui::Window::close(teleport, triggerCallback);
             return;
@@ -62,10 +66,7 @@ public:
         _camera_canvas->setAlign(LV_ALIGN_CENTER);
         _camera_canvas->addFlag(LV_OBJ_FLAG_CLICKABLE);
         _camera_canvas->setOpa(0);
-        _camera_canvas->onClick().connect([&]() {
-            _is_camera_minimized = !_is_camera_minimized;
-            update_camera_canvas();
-        });
+        // Stays clickable so taps don't reach the launcher underneath; no tap-to-minimize in kiosk mode
 
         update_camera_canvas();
     }
@@ -106,7 +107,7 @@ private:
     std::unique_ptr<Label> _label_msg;
     std::unique_ptr<Canvas> _camera_canvas;
     bool _is_camera_opened    = false;
-    bool _is_camera_minimized = true;
+    bool _is_camera_minimized = false;  // always full screen
     bool _is_camera_closing   = false;
 
     /* ------------------------------- Kiss mode ------------------------------- */
@@ -114,6 +115,9 @@ private:
     kiss::AirKissDetector _detector;
     lv_obj_t* _btn_kiss       = nullptr;
     lv_obj_t* _btn_kiss_label = nullptr;
+    lv_obj_t* _btn_time       = nullptr;  // "Set time" (hidden in Kiss mode)
+    lv_obj_t* _time_panel     = nullptr;  // date/time picker, created on demand
+    lv_obj_t* _time_roller[5] = {};       // year, month, day, hour, minute
     lv_obj_t* _kiss_layer     = nullptr;  // everything below is a child of this
     lv_obj_t* _face_box       = nullptr;
     lv_obj_t* _mouth_dot[2]   = {nullptr, nullptr};
@@ -172,6 +176,134 @@ private:
         self->set_kiss_mode(!self->_kiss_mode);
     }
 
+    /* ---------------------------- Date/time picker ---------------------------- */
+    static constexpr int TIME_YEAR_MIN = 2024;
+    static constexpr int TIME_YEAR_MAX = 2040;
+
+    static void on_time_btn_clicked(lv_event_t* e)
+    {
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->open_time_panel();
+    }
+    static void on_time_cancel(lv_event_t* e)
+    {
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->close_time_panel();
+    }
+    static void on_time_save(lv_event_t* e)
+    {
+        auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        tm t       = {};
+        t.tm_year  = TIME_YEAR_MIN + lv_roller_get_selected(self->_time_roller[0]) - 1900;
+        t.tm_mon   = lv_roller_get_selected(self->_time_roller[1]);
+        t.tm_mday  = lv_roller_get_selected(self->_time_roller[2]) + 1;
+        t.tm_hour  = lv_roller_get_selected(self->_time_roller[3]);
+        t.tm_min   = lv_roller_get_selected(self->_time_roller[4]);
+        t.tm_sec   = 0;
+        // Clamp the day to the month's length (e.g. Feb 31 -> Feb 28/29)
+        static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int y   = t.tm_year + 1900;
+        int max = mdays[t.tm_mon] + ((t.tm_mon == 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) ? 1 : 0);
+        if (t.tm_mday > max) t.tm_mday = max;
+        GetHAL()->setRtcTime(t);
+        self->close_time_panel();
+    }
+
+    lv_obj_t* make_roller(lv_obj_t* parent, const std::string& opts, int sel, const char* title)
+    {
+        lv_obj_t* col = make_plain(parent);
+        lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(col, 8, 0);
+        make_label(col, &lv_font_montserrat_20, 0xAAAAAA, title);
+        lv_obj_t* r = lv_roller_create(col);
+        lv_roller_set_options(r, opts.c_str(), LV_ROLLER_MODE_NORMAL);
+        lv_roller_set_visible_row_count(r, 3);
+        lv_obj_set_width(r, title[0] == 'Y' ? 130 : 100);
+        lv_obj_set_style_text_font(r, &lv_font_montserrat_32, 0);
+        lv_obj_set_style_text_font(r, &lv_font_montserrat_32, LV_PART_SELECTED);
+        lv_obj_set_style_bg_color(r, lv_color_hex(0x2A2A2A), 0);
+        lv_obj_set_style_text_color(r, lv_color_hex(0x9A9A9A), 0);
+        lv_obj_set_style_border_width(r, 0, 0);
+        lv_obj_set_style_bg_color(r, lv_color_hex(COLOR_KISS), LV_PART_SELECTED);
+        lv_obj_set_style_text_color(r, lv_color_hex(0xFFFFFF), LV_PART_SELECTED);
+        lv_roller_set_selected(r, sel, LV_ANIM_OFF);
+        return r;
+    }
+
+    static std::string range_opts(int from, int to, bool pad)
+    {
+        std::string o;
+        char b[8];
+        for (int i = from; i <= to; i++) {
+            snprintf(b, sizeof(b), pad ? "%02d" : "%d", i);
+            if (!o.empty()) o += "\n";
+            o += b;
+        }
+        return o;
+    }
+
+    lv_obj_t* make_panel_btn(lv_obj_t* parent, const char* text, uint32_t color, lv_event_cb_t cb)
+    {
+        lv_obj_t* b = lv_button_create(parent);
+        lv_obj_set_size(b, 180, 60);
+        lv_obj_set_style_radius(b, 30, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, this);
+        lv_obj_center(make_label(b, &lv_font_montserrat_24, 0xFFFFFF, text));
+        return b;
+    }
+
+    void open_time_panel()
+    {
+        if (_time_panel || _kiss_mode) {
+            return;
+        }
+        time_t now_t = time(nullptr);
+        tm now;
+        localtime_r(&now_t, &now);
+        int year = std::clamp(now.tm_year + 1900, TIME_YEAR_MIN, TIME_YEAR_MAX);
+
+        _time_panel = lv_obj_create(_camera_canvas->get());
+        lv_obj_set_size(_time_panel, 760, 440);
+        lv_obj_center(_time_panel);
+        lv_obj_remove_flag(_time_panel, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(_time_panel, lv_color_hex(0x1C1C1C), 0);
+        lv_obj_set_style_bg_opa(_time_panel, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(_time_panel, 0, 0);
+        lv_obj_set_style_radius(_time_panel, 24, 0);
+
+        lv_obj_t* title = make_label(_time_panel, &lv_font_montserrat_28, 0xF4F3F3, "Set date and time");
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
+
+        lv_obj_t* row = make_plain(_time_panel);
+        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 64);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_pad_column(row, 14, 0);
+
+        _time_roller[0] = make_roller(row, range_opts(TIME_YEAR_MIN, TIME_YEAR_MAX, false), year - TIME_YEAR_MIN, "Year");
+        _time_roller[1] = make_roller(row, range_opts(1, 12, true), now.tm_mon, "Month");
+        _time_roller[2] = make_roller(row, range_opts(1, 31, true), now.tm_mday - 1, "Day");
+        _time_roller[3] = make_roller(row, range_opts(0, 23, true), now.tm_hour, "Hour");
+        _time_roller[4] = make_roller(row, range_opts(0, 59, true), now.tm_min, "Min");
+
+        lv_obj_t* cancel = make_panel_btn(_time_panel, "Cancel", 0x383838, on_time_cancel);
+        lv_obj_align(cancel, LV_ALIGN_BOTTOM_MID, -110, -8);
+        lv_obj_t* save = make_panel_btn(_time_panel, "Save", COLOR_KISS, on_time_save);
+        lv_obj_align(save, LV_ALIGN_BOTTOM_MID, 110, -8);
+    }
+
+    void close_time_panel()
+    {
+        if (_time_panel) {
+            lv_obj_delete_async(_time_panel);  // may be called from one of its own buttons
+            _time_panel = nullptr;
+            for (auto& r : _time_roller) r = nullptr;
+        }
+    }
+
     void create_kiss_ui()
     {
         lv_obj_t* canvas = _camera_canvas->get();
@@ -186,6 +318,16 @@ private:
         lv_obj_add_event_cb(_btn_kiss, on_kiss_btn_clicked, LV_EVENT_CLICKED, this);
         _btn_kiss_label = make_label(_btn_kiss, &lv_font_montserrat_20, 0xF4F3F3, "Kiss mode");
         lv_obj_center(_btn_kiss_label);
+
+        // Set date/time button, left of the Kiss mode button
+        _btn_time = lv_button_create(canvas);
+        lv_obj_set_size(_btn_time, 170, 56);
+        lv_obj_align(_btn_time, LV_ALIGN_BOTTOM_RIGHT, -16 - 190 - 16, -16);
+        lv_obj_set_style_radius(_btn_time, 28, 0);
+        lv_obj_set_style_bg_color(_btn_time, lv_color_hex(0x383838), 0);
+        lv_obj_set_style_shadow_width(_btn_time, 0, 0);
+        lv_obj_add_event_cb(_btn_time, on_time_btn_clicked, LV_EVENT_CLICKED, this);
+        lv_obj_center(make_label(_btn_time, &lv_font_montserrat_20, 0xF4F3F3, "Set time"));
 
         // Overlay layer, same size as the canvas, never takes touches
         _kiss_layer = make_plain(canvas);
@@ -304,10 +446,13 @@ private:
             }
             lv_obj_remove_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(_btn_kiss_label, "Kiss mode: ON");
+            close_time_panel();
+            lv_obj_add_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
         } else {
             lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(_btn_kiss_label, "Kiss mode");
+            lv_obj_remove_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
         }
     }
@@ -507,6 +652,24 @@ void PanelCamera::init()
         _window->init(lv_screen_active());
         _window->open();
     });
+
+    // Startup ticket on the thermal printer
+    {
+        char stamp[32] = "";
+        time_t now_t   = time(nullptr);
+        struct tm tm_now;
+        localtime_r(&now_t, &tm_now);
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+        std::string t = "Air Kiss Detector\nstarted ";
+        t += stamp;
+        t += "\n\n\n\n";
+        GetHAL()->printerWrite(t);
+    }
+
+    // Boot straight into the camera feed (closing the window returns to the launcher)
+    _window = std::make_unique<CameraWindow>();
+    _window->init(lv_screen_active());
+    _window->open(true);  // no opening animation
 }
 
 void PanelCamera::update(bool isStacked)

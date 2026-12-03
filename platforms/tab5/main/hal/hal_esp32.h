@@ -101,7 +101,7 @@ private:
     bool wifi_init();
     void imu_init();
     void update_system_time();
-    void fix_rtc_if_invalid();
+    void start_time_command();
 
     uint8_t _current_lcd_brightness = 100;
     bool _charge_qc_enable          = false;

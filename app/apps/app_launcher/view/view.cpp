@@ -30,10 +30,9 @@ void LauncherView::init()
     // Base screen
     lv_obj_remove_flag(lv_screen_active(), LV_OBJ_FLAG_SCROLLABLE);
 
-    // Background image
-    _img_bg = std::make_unique<Image>(lv_screen_active());
-    _img_bg->setAlign(LV_ALIGN_CENTER);
-    _img_bg->setSrc(&launcher_bg);
+    // Kiosk: no launcher background graphic, just black behind the camera feed
+    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(lv_screen_active(), LV_OPA_COVER, LV_PART_MAIN);
 
     // Install panels (stripped down to camera + mic recording demos)
     _panels.push_back(std::make_unique<PanelCamera>());
