@@ -409,7 +409,8 @@ private:
             lv_timer_set_repeat_count(t, 1);
             return;
         }
-        show_review_photo(0);  // oldest first: start at the oldest, swipe left / > for newer
+        // Kept oldest to newest, but opens on the newest: swipe right / < for older
+        show_review_photo((int)_review_files.size() - 1);
     }
 
     void show_review_photo(int idx)
