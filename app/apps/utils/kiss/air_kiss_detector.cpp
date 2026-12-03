@@ -23,6 +23,7 @@ void AirKissDetector::reset()
     _eye_hist.clear();
     _box_recent.clear();
     _baseline_eye = 0;
+    _settle_until = 0;
     _moving       = false;
     _smacks.clear();
     _low_frames       = 0;
@@ -168,7 +169,7 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
         return;
     }
 
-    if (low && !_pending_decision && t >= _cooldown_until) {
+    if (low && !_pending_decision && t >= _cooldown_until && t >= _settle_until) {
         if (_low_frames == 0) {
             _first_low_ms = t;
         }
@@ -232,6 +233,20 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
     if (frame_id != _last_frame_id) {
         _last_frame_id = frame_id;
         if (pick_face(faces)) {
+            // Settle after a major change: a face arriving, or coming back after turning away (no usable frontal
+            // face for a moment), fired false kisses while the expression and the measurements settled. Nothing
+            // can start a pucker until the face has been steady for settleMs; a face gone for a long time is
+            // treated as a new person and its baselines are rebuilt.
+            uint32_t gap = _last_face_ms ? frame_ms - _last_face_ms : UINT32_MAX;
+            if (gap > newPersonMs) {
+                _baseline_lip.clear();
+                _baseline_kp.clear();
+                _recent_n.clear();
+            }
+            if (gap > settleGapMs) {
+                _settle_until = frame_ms + settleMs;
+                mclog::tagInfo(_tag, "face back after {} ms: settling", gap == UINT32_MAX ? 0 : gap);
+            }
             _out.hasFace  = true;
             _last_face_ms = frame_ms;
             // Distance changes: the lip measurement doesn't scale perfectly with the face, so moving away from
@@ -262,6 +277,7 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
                 moving = _moving;  // stale keypoints: keep the last verdict
             }
             if (moving) {
+                _settle_until = frame_ms + settleMs;
                 _low_frames = 0;
                 _recent_n.clear();
                 if (_pucker_active) {
@@ -388,7 +404,7 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
         _out.state = State::Pucker;
     } else if (!_out.hasFace) {
         _out.state = State::NoFace;
-    } else if (_out.baseline <= 0) {
+    } else if (_out.baseline <= 0 || nowMs < _settle_until) {
         _out.state = State::Calibrating;
     } else {
         _out.state = State::Watching;

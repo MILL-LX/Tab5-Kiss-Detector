@@ -1024,7 +1024,13 @@ private:
             set_visible(_mouth_dot[1], false);
         }
         // The prompt shows only while a face is in view, and not over a kiss photo
-        if (_prompt) set_visible(_prompt, out.hasFace && _still_until == 0);
+        if (_prompt) {
+            set_visible(_prompt, out.hasFace && _still_until == 0);
+            // While the detector settles on a face that just arrived or moved, ask for stillness instead
+            set_text_if_changed(_prompt, out.state == kiss::AirKissDetector::State::Calibrating
+                                             ? "Hold still..."
+                                             : "Blow a kiss at the camera!");
+        }
 
         // Meters
         lv_bar_set_value(_bar_pucker, (int32_t)(out.puckerLevel * 100), LV_ANIM_OFF);
@@ -1039,7 +1045,7 @@ private:
         const char* state_text = "";
         switch (out.state) {
             case kiss::AirKissDetector::State::NoFace: state_text = "No face"; break;
-            case kiss::AirKissDetector::State::Calibrating: state_text = "Relax face..."; break;
+            case kiss::AirKissDetector::State::Calibrating: state_text = "Hold still..."; break;
             case kiss::AirKissDetector::State::Watching: state_text = "Watching"; break;
             case kiss::AirKissDetector::State::Pucker: state_text = "Pucker!"; break;
             case kiss::AirKissDetector::State::Cooldown: state_text = "Got it"; break;

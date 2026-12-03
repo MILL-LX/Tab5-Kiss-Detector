@@ -77,6 +77,11 @@ public:
     // Face moving toward/away from the camera: eye distance changing by more than movingScale within
     // movingWindowMs suspends detection
     uint32_t movingWindowMs   = 500;
+    // Settling: a face that appears, returns after turning away (no frontal face for settleGapMs) or moves must
+    // stay steady for settleMs before a pucker can start; gone longer than newPersonMs = new baselines
+    uint32_t settleMs         = 1500;
+    uint32_t settleGapMs      = 300;
+    uint32_t newPersonMs      = 3000;
     float movingScale         = 0.20f;
 
 private:
@@ -113,7 +118,8 @@ private:
     std::deque<Sample> _eye_hist;     // recent face sizes (smoothed box width)
     std::deque<float> _box_recent;    // last 3 box widths, for a median-of-3
     float _baseline_eye        = 0;   // face size the baselines were built at
-    bool _moving               = false;  // last frame added to the baseline
+    bool _moving               = false;
+    uint32_t _settle_until     = 0;  // no pucker can start before this (face just arrived, returned or moved)  // last frame added to the baseline
     uint32_t _cooldown_until   = 0;
 
     bool pick_face(const std::vector<hal::HalBase::FaceDet_t>& faces);
