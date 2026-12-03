@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <string>
+#include <vector>
 
 using namespace launcher_view;
 using namespace smooth_ui_toolkit;
@@ -123,6 +124,16 @@ private:
     uint32_t _still_until     = 0;
     lv_obj_t* _prompt         = nullptr;  // "Blow a kiss" when no photo is showing
     lv_obj_t* _btn_time       = nullptr;  // "Set time" (hidden in Kiss mode)
+    lv_obj_t* _btn_review     = nullptr;  // "Photos" (hidden in Kiss mode)
+    lv_obj_t* _review         = nullptr;  // full-screen photo viewer, created on demand
+    lv_obj_t* _review_img     = nullptr;
+    lv_obj_t* _review_label   = nullptr;
+    lv_obj_t* _review_msg     = nullptr;
+    lv_obj_t* _review_prev    = nullptr;
+    lv_obj_t* _review_next    = nullptr;
+    lv_image_dsc_t _review_dsc = {};
+    std::vector<std::string> _review_files;
+    int _review_idx = 0;
     lv_obj_t* _time_panel     = nullptr;  // date/time picker, created on demand
     lv_obj_t* _time_roller[5] = {};       // year, month, day, hour, minute
     lv_obj_t* _kiss_layer     = nullptr;  // everything below is a child of this
@@ -188,6 +199,170 @@ private:
     {
         auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
         self->set_kiss_mode(!self->_kiss_mode);
+    }
+
+    /* ------------------------------ Photo review ------------------------------ */
+    static void on_review_btn_clicked(lv_event_t* e)
+    {
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->open_review();
+    }
+    static void on_review_close(lv_event_t* e)
+    {
+        static_cast<CameraWindow*>(lv_event_get_user_data(e))->close_review();
+    }
+    static void on_review_prev(lv_event_t* e)
+    {
+        auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        self->show_review_photo(self->_review_idx - 1);
+    }
+    static void on_review_next(lv_event_t* e)
+    {
+        auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        self->show_review_photo(self->_review_idx + 1);
+    }
+    static void on_review_gesture(lv_event_t* e)
+    {
+        auto* self    = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        lv_indev_t* i = lv_indev_active();
+        if (i == nullptr) return;
+        lv_dir_t dir = lv_indev_get_gesture_dir(i);
+        if (dir == LV_DIR_LEFT) {
+            self->show_review_photo(self->_review_idx + 1);  // swipe left: next (newer) photo
+        } else if (dir == LV_DIR_RIGHT) {
+            self->show_review_photo(self->_review_idx - 1);  // swipe right: previous (older) photo
+        }
+        lv_indev_wait_release(i);
+    }
+
+    lv_obj_t* make_round_btn(lv_obj_t* parent, const char* text, int32_t w, lv_event_cb_t cb)
+    {
+        lv_obj_t* b = lv_button_create(parent);
+        lv_obj_set_size(b, w, 64);
+        lv_obj_set_style_radius(b, 32, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_50, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        // Greyed out when there's nothing further in that direction
+        lv_obj_set_style_bg_opa(b, LV_OPA_20, LV_STATE_DISABLED);
+        lv_obj_set_style_text_color(b, lv_color_hex(0x555555), LV_STATE_DISABLED);
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, this);
+        lv_obj_center(make_label(b, &lv_font_montserrat_28, 0xFFFFFF, text));
+        return b;
+    }
+
+    void open_review()
+    {
+        if (_review || _kiss_mode) {
+            return;
+        }
+        close_time_panel();
+        _camera_canvas->addFlag(LV_OBJ_FLAG_HIDDEN);  // stop drawing the live preview underneath
+
+        _review = lv_obj_create(lv_screen_active());
+        lv_obj_remove_style_all(_review);
+        lv_obj_set_size(_review, 1280, 720);
+        lv_obj_set_pos(_review, 0, 0);
+        lv_obj_set_style_bg_color(_review, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(_review, LV_OPA_COVER, 0);
+        lv_obj_add_flag(_review, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(_review, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(_review, on_review_gesture, LV_EVENT_GESTURE, this);
+
+        _review_img = lv_image_create(_review);
+        lv_obj_center(_review_img);
+        lv_obj_remove_flag(_review_img, LV_OBJ_FLAG_CLICKABLE);
+
+        _review_msg = make_label(_review, &lv_font_montserrat_32, 0xBBBBBB, "");
+        lv_obj_center(_review_msg);
+
+        _review_label = make_label(_review, &lv_font_montserrat_22, 0xFFFFFF, "");
+        lv_obj_set_style_bg_color(_review_label, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(_review_label, LV_OPA_50, 0);
+        lv_obj_set_style_pad_hor(_review_label, 16, 0);
+        lv_obj_set_style_pad_ver(_review_label, 8, 0);
+        lv_obj_set_style_radius(_review_label, 12, 0);
+        lv_obj_align(_review_label, LV_ALIGN_TOP_LEFT, 16, 16);
+
+        lv_obj_t* close = make_round_btn(_review, LV_SYMBOL_CLOSE "  Close", 180, on_review_close);
+        lv_obj_align(close, LV_ALIGN_TOP_RIGHT, -16, 16);
+        _review_prev = make_round_btn(_review, LV_SYMBOL_LEFT, 80, on_review_prev);
+        lv_obj_align(_review_prev, LV_ALIGN_LEFT_MID, 16, 0);
+        _review_next = make_round_btn(_review, LV_SYMBOL_RIGHT, 80, on_review_next);
+        lv_obj_align(_review_next, LV_ALIGN_RIGHT_MID, -16, 0);
+        lv_obj_add_state(_review_prev, LV_STATE_DISABLED);
+        lv_obj_add_state(_review_next, LV_STATE_DISABLED);
+
+        _review_files = GetHAL()->listKissPhotos();
+        if (_review_files.empty()) {
+            lv_label_set_text(_review_msg, "No photos on the SD card yet");
+            lv_obj_add_flag(_review_label, LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+        show_review_photo(0);  // oldest first: start at the oldest, swipe left / > for newer
+    }
+
+    void show_review_photo(int idx)
+    {
+        if (_review == nullptr || _review_files.empty()) {
+            return;
+        }
+        idx = std::clamp(idx, 0, (int)_review_files.size() - 1);
+        bool same = idx == _review_idx && lv_image_get_src(_review_img) != nullptr;
+        _review_idx = idx;
+        // The label sets the button's text colour explicitly, so grey it too
+        auto set_enabled = [](lv_obj_t* b, bool en) {
+            if (en) lv_obj_remove_state(b, LV_STATE_DISABLED);
+            else lv_obj_add_state(b, LV_STATE_DISABLED);
+            lv_obj_set_style_text_color(lv_obj_get_child(b, 0), lv_color_hex(en ? 0xFFFFFF : 0x555555), 0);
+        };
+        set_enabled(_review_prev, idx > 0);
+        set_enabled(_review_next, idx < (int)_review_files.size() - 1);
+        if (same) {
+            return;  // already at the first/last photo
+        }
+        const std::string& path = _review_files[idx];
+        std::string name        = path.substr(path.rfind('/') + 1);
+        char text[96];
+        snprintf(text, sizeof(text), "%d / %d   %s", idx + 1, (int)_review_files.size(), name.c_str());
+        lv_label_set_text(_review_label, text);
+
+        int w = 0, h = 0;
+        const uint8_t* px = GetHAL()->loadKissPhoto(path, w, h);
+        if (px == nullptr) {
+            lv_obj_add_flag(_review_img, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(_review_msg, "Can't show this photo");
+            return;
+        }
+        _review_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+        _review_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+        _review_dsc.header.w      = w;
+        _review_dsc.header.h      = h;
+        _review_dsc.header.stride = w * 2;
+        _review_dsc.data_size     = w * h * 2;
+        _review_dsc.data          = px;
+        lv_image_cache_drop(&_review_dsc);
+        lv_image_set_src(_review_img, &_review_dsc);
+        lv_obj_center(_review_img);
+        lv_obj_invalidate(_review_img);
+        lv_obj_remove_flag(_review_img, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(_review_msg, "");
+    }
+
+    void close_review()
+    {
+        if (_review == nullptr) {
+            return;
+        }
+        lv_obj_delete_async(_review);  // called from its own Close button
+        _review       = nullptr;
+        _review_img   = nullptr;
+        _review_label = nullptr;
+        _review_msg   = nullptr;
+        _review_prev  = nullptr;
+        _review_next  = nullptr;
+        _review_files.clear();
+        _review_idx = 0;
+        _camera_canvas->removeFlag(LV_OBJ_FLAG_HIDDEN);
     }
 
     /* ---------------------------- Date/time picker ---------------------------- */
@@ -359,6 +534,16 @@ private:
         lv_obj_add_event_cb(_btn_time, on_time_btn_clicked, LV_EVENT_CLICKED, this);
         lv_obj_center(make_label(_btn_time, &lv_font_montserrat_20, 0xF4F3F3, "Set time"));
 
+        // Photo review button, left of Set time
+        _btn_review = lv_button_create(screen);
+        lv_obj_set_size(_btn_review, 170, 56);
+        lv_obj_align(_btn_review, LV_ALIGN_BOTTOM_RIGHT, -16 - 190 - 16 - 170 - 16, -16);
+        lv_obj_set_style_radius(_btn_review, 28, 0);
+        lv_obj_set_style_bg_color(_btn_review, lv_color_hex(0x383838), 0);
+        lv_obj_set_style_shadow_width(_btn_review, 0, 0);
+        lv_obj_add_event_cb(_btn_review, on_review_btn_clicked, LV_EVENT_CLICKED, this);
+        lv_obj_center(make_label(_btn_review, &lv_font_montserrat_20, 0xF4F3F3, LV_SYMBOL_IMAGE "  Photos"));
+
         _face_box = make_plain(_kiss_layer);
         lv_obj_set_style_border_width(_face_box, 2, 0);
         lv_obj_set_style_border_color(_face_box, lv_color_hex(0x7FD1FF), 0);
@@ -472,13 +657,20 @@ private:
             lv_label_set_text(_btn_kiss_label, "Kiss mode: ON");
             close_time_panel();
             lv_obj_add_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
         } else {
             lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
             hide_still();
+            if (_still_buf) {  // give the 1.8 MB back for photo review
+                lv_image_set_src(_still, nullptr);
+                free(_still_buf);
+                _still_buf = nullptr;
+            }
             update_camera_canvas();
             lv_label_set_text(_btn_kiss_label, "Kiss mode");
             lv_obj_remove_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(_btn_review, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
         }
     }
@@ -564,6 +756,28 @@ private:
         GetHAL()->printerWriteTicket(t);  // appends a random story from /sd/kiss/stories, then feeds
     }
 
+    // Kiss mode redraw economy: every LVGL invalidation makes the screen render, which holds the display lock
+    // and freezes the live preview, so only touch widgets whose content actually changed
+    static void set_text_if_changed(lv_obj_t* label, const char* text)
+    {
+        if (strcmp(lv_label_get_text(label), text) != 0) {
+            lv_label_set_text(label, text);
+        }
+    }
+    static void set_visible(lv_obj_t* obj, bool visible)
+    {
+        if (visible == lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) {
+            if (visible) lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    static void set_text_color_if_changed(lv_obj_t* obj, uint32_t color)
+    {
+        if (lv_color_to_u32(lv_obj_get_style_text_color(obj, 0)) != lv_color_to_u32(lv_color_hex(color))) {
+            lv_obj_set_style_text_color(obj, lv_color_hex(color), 0);
+        }
+    }
+
     void update_kiss_ui()
     {
         uint32_t now = GetHAL()->millis();
@@ -604,8 +818,11 @@ private:
                 break;
             case kiss::AirKissDetector::Event::PuckerStart:
                 show_banner("Pucker detected", 0xBBBBBB, &lv_font_montserrat_28, now);
-                GetHAL()->captureKissFrame();  // photo is kept only if this pucker becomes a kiss
                 _cam_lit_until = now + 1200;
+                break;
+            case kiss::AirKissDetector::Event::PuckerEnd:
+                // Photo = the last frame where the pucker was still seen; saved only if this becomes a kiss
+                GetHAL()->holdKissFrame(out.photoFrameId);
                 break;
             case kiss::AirKissDetector::Event::SmackOnly:
                 show_banner("Smack heard", 0xBBBBBB, &lv_font_montserrat_28, now);
@@ -621,20 +838,23 @@ private:
             frame_to_canvas(out.face.x, out.face.y, x, y);
             lv_obj_set_pos(_face_box, x, y);
             lv_obj_set_size(_face_box, (int32_t)(out.face.w * PV_SCALE), (int32_t)(out.face.h * PV_SCALE));
-            lv_obj_set_style_border_color(
-                _face_box,
-                lv_color_hex(out.state == kiss::AirKissDetector::State::Pucker ? COLOR_KISS : 0x7FD1FF), 0);
-            lv_obj_remove_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
+            {
+                lv_color_t c = lv_color_hex(out.state == kiss::AirKissDetector::State::Pucker ? COLOR_KISS : 0x7FD1FF);
+                if (lv_color_to_u32(lv_obj_get_style_border_color(_face_box, 0)) != lv_color_to_u32(c)) {
+                    lv_obj_set_style_border_color(_face_box, c, 0);
+                }
+            }
+            set_visible(_face_box, true);
             const kiss::AirKissDetector::Point* m[2] = {&out.mouthL, &out.mouthR};
             for (int i = 0; i < 2; i++) {
                 frame_to_canvas(m[i]->x, m[i]->y, x, y);
                 lv_obj_set_pos(_mouth_dot[i], x - 4, y - 4);
-                lv_obj_remove_flag(_mouth_dot[i], LV_OBJ_FLAG_HIDDEN);
+                set_visible(_mouth_dot[i], true);
             }
         } else {
-            lv_obj_add_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(_mouth_dot[0], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(_mouth_dot[1], LV_OBJ_FLAG_HIDDEN);
+            set_visible(_face_box, false);
+            set_visible(_mouth_dot[0], false);
+            set_visible(_mouth_dot[1], false);
         }
 
         // Meters
@@ -644,8 +864,8 @@ private:
         // Signal icons: camera lit while puckering or after a kiss, mic lit after a smack
         bool cam_lit = out.state == kiss::AirKissDetector::State::Pucker || now < _cam_lit_until;
         bool mic_lit = now < _mic_lit_until;
-        lv_obj_set_style_text_color(_icon_cam, lv_color_hex(cam_lit ? COLOR_KISS : COLOR_DIM), 0);
-        lv_obj_set_style_text_color(_icon_mic, lv_color_hex(mic_lit ? COLOR_KISS : COLOR_DIM), 0);
+        set_text_color_if_changed(_icon_cam, cam_lit ? COLOR_KISS : COLOR_DIM);
+        set_text_color_if_changed(_icon_mic, mic_lit ? COLOR_KISS : COLOR_DIM);
 
         const char* state_text = "";
         switch (out.state) {
@@ -655,14 +875,14 @@ private:
             case kiss::AirKissDetector::State::Pucker: state_text = "Pucker!"; break;
             case kiss::AirKissDetector::State::Cooldown: state_text = "Got it"; break;
         }
-        lv_label_set_text(_label_state, state_text);
+        set_text_if_changed(_label_state, state_text);
         std::string photo = GetHAL()->getLastKissPhoto();
         // Use libc snprintf: LVGL's built-in printf has no float support, which shifts the following args
         char counts[160];
         snprintf(counts, sizeof(counts), "Kisses: %d (%d silent)\nFace det: %.1f fps\n%s%s",
                  out.confirmedCount + out.silentCount, out.silentCount, out.fps, photo.empty() ? "" : "Photo: ",
                  photo.c_str());
-        lv_label_set_text(_label_counts, counts);
+        set_text_if_changed(_label_counts, counts);
 
         // Kiss photo timeout
         if (_still_until != 0 && now >= _still_until) {

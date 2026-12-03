@@ -418,7 +418,8 @@ static void _kiss_listen_task_fn(void* param)
 void kiss_mic_listener_set_enable(bool enable)
 {
     if (enable && _kiss_listen_task == nullptr) {
-        xTaskCreatePinnedToCore(_kiss_listen_task_fn, "kiss_mic", 8 * 1024, nullptr, 4, &_kiss_listen_task, 0);
+        // Core 1: core 0 is kept for face detection, which now outranks LVGL there
+        xTaskCreatePinnedToCore(_kiss_listen_task_fn, "kiss_mic", 8 * 1024, nullptr, 4, &_kiss_listen_task, 1);
     }
     _kiss_listen_enabled = enable;
     if (!enable) {

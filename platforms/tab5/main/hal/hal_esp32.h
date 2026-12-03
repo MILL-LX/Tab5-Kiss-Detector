@@ -59,9 +59,12 @@ public:
     bool isCameraCapturing() override;
     void setKissSensingEnable(bool enable) override;
     void captureKissFrame() override;
+    void holdKissFrame(uint32_t frameId) override;
     void saveKissFrame(const std::string& label) override;
     std::string getLastKissPhoto() override;
     const uint8_t* getKissFrame() override;
+    std::vector<std::string> listKissPhotos() override;
+    const uint8_t* loadKissPhoto(const std::string& path, int& w, int& h) override;
     void printerWrite(const std::string& data) override;
     void printerWriteTicket(const std::string& head) override;
 

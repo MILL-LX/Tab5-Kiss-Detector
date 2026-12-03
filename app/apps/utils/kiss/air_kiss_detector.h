@@ -20,7 +20,7 @@ namespace kiss {
 class AirKissDetector {
 public:
     enum class State { NoFace, Calibrating, Watching, Pucker, Cooldown };
-    enum class Event { None, PuckerStart, Confirmed, Silent, SmackOnly };
+    enum class Event { None, PuckerStart, PuckerEnd, Confirmed, Silent, SmackOnly };
 
     struct Point {
         float x = 0, y = 0;
@@ -41,6 +41,7 @@ public:
         float fps         = 0;
         int confirmedCount = 0;
         int silentCount    = 0;
+        uint32_t photoFrameId = 0;  // last frame where the pucker was still seen (valid at PuckerEnd)
     };
 
     void reset();
@@ -60,7 +61,7 @@ public:
     float puckerFactor        = 0.90f;  // 2 smoothed frames below this
     float strongPuckerFactor  = 0.84f;  // or 1 smoothed frame below this
     float recoverFactor       = 0.94f;
-    uint32_t minPuckerMs      = 100;
+    uint32_t minPuckerMs      = 250;  // single-frame dips (~135 ms) were firing false silent kisses
     uint32_t maxPuckerMs      = 4000;
     uint32_t smackWindowMs    = 500;
     uint32_t cooldownMs       = 1000;
@@ -92,6 +93,7 @@ private:
     uint32_t _pucker_end_ms    = 0;
     bool _pending_decision     = false;
     bool _pucker_started_evt   = false;
+    bool _pucker_closed_evt    = false;  // a valid pucker just ended
     uint32_t _cooldown_until   = 0;
 
     bool pick_face(const std::vector<hal::HalBase::FaceDet_t>& faces);

@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include <string.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -37,6 +38,7 @@
 #include <algorithm>
 #include "human_face_detect.hpp"
 #include "driver/jpeg_encode.h"
+#include "driver/jpeg_decode.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <ctime>
@@ -237,6 +239,17 @@ static uint8_t* det_buf                = nullptr;
 static const size_t det_buf_size       = DET_W * DET_H * 2;  // RGB565, 460800 = 3600 * 128
 static SemaphoreHandle_t det_frame_sem = nullptr;
 static TaskHandle_t det_task_handle    = nullptr;
+static std::atomic<uint32_t> det_seq{0};  // id of the frame in det_buf
+static std::atomic<uint32_t> det_handoff_ms{0};  // when det_buf was filled
+
+// Full-resolution copies of the last few analysed frames, so the kiss photo can be the exact frame where the
+// pucker was last seen (the decision comes a few frames later)
+#define RING_N 5
+#define RING_FRAME_SIZE (1280 * 720 * 2)
+static uint8_t* ring_buf[RING_N] = {};
+static uint32_t ring_id[RING_N]  = {};
+static std::mutex ring_mutex;
+static bool ring_ok = false;
 
 extern void kiss_mic_listener_set_enable(bool enable);
 
@@ -365,6 +378,8 @@ static void face_inference_task(void* arg)
             continue;
         }
         uint32_t frame_time = esp_timer_get_time() / 1000;
+        uint32_t frame_seq  = det_seq;  // read now: a new frame may be handed off once det_buf is released
+        uint32_t wait_ms    = frame_time - det_handoff_ms;
 
         dl::image::img_t img = {
             .data     = det_buf,
@@ -411,8 +426,8 @@ static void face_inference_task(void* arg)
             fps              = fps_count * 1000.0f / (now - fps_window_start);
             fps_window_start = now;
             fps_count        = 0;
-            ESP_LOGI(TAG, "face det %.1f fps, %d face(s), last run %lu ms", fps, (int)faces.size(),
-                     (unsigned long)(now - frame_time));
+            ESP_LOGI(TAG, "face det %.1f fps, %d face(s), last run %lu ms (waited %lu ms)", fps, (int)faces.size(),
+                     (unsigned long)(now - frame_time), (unsigned long)wait_ms);
         }
 
         {
@@ -420,7 +435,7 @@ static void face_inference_task(void* arg)
             std::lock_guard<std::mutex> lock(vd.mutex);
             vd.faces  = std::move(faces);
             vd.timeMs = frame_time;
-            vd.frameId++;
+            vd.frameId = frame_seq;
             if (fps >= 0) {
                 vd.fps = fps;
             }
@@ -428,6 +443,45 @@ static void face_inference_task(void* arg)
 
         // Let lower priority work (and the idle task) on core 0 breathe
         vTaskDelay(1);
+    }
+}
+
+// The frame ring takes ~9 MB of PSRAM, so it only exists while Kiss mode is on (photo review needs the room)
+static void ring_free_locked()
+{
+    for (int i = 0; i < RING_N; i++) {
+        if (ring_buf[i]) heap_caps_free(ring_buf[i]);
+        ring_buf[i] = nullptr;
+        ring_id[i]  = 0;
+    }
+    ring_ok = false;
+}
+
+static void ring_alloc()
+{
+    std::lock_guard<std::mutex> lock(ring_mutex);
+    if (ring_ok) {
+        return;
+    }
+    bool ok = true;
+    for (int i = 0; i < RING_N && ok; i++) {
+        ring_buf[i] = (uint8_t*)heap_caps_aligned_calloc(128, RING_FRAME_SIZE, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        ok          = ring_buf[i] != nullptr;
+    }
+    if (!ok) {
+        ring_free_locked();
+    }
+    ring_ok = ok;
+    ESP_LOGI(TAG, "frame ring %s, free PSRAM %u", ok ? "ready" : "alloc FAILED",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+static void ring_release()
+{
+    std::lock_guard<std::mutex> lock(ring_mutex);
+    if (ring_ok) {
+        ring_free_locked();
+        ESP_LOGI(TAG, "frame ring freed, free PSRAM %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     }
 }
 
@@ -446,7 +500,9 @@ static void ensure_face_inference_ready()
     if (det_task_handle == nullptr) {
         // Internal-RAM stack: model loading touches flash, which asserts if the stack is in PSRAM
         ESP_LOGI(TAG, "free internal heap before face_det task: %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-        if (xTaskCreatePinnedToCore(face_inference_task, "face_det", 24 * 1024, NULL, 2, &det_task_handle, 0) != pdPASS) {
+        // Priority 5, above LVGL (4): a frame is analysed as soon as it arrives instead of waiting for a screen
+        // render to finish (that wait halved the detection rate and delayed every result)
+        if (xTaskCreatePinnedToCore(face_inference_task, "face_det", 24 * 1024, NULL, 5, &det_task_handle, 0) != pdPASS) {
             ESP_LOGE(TAG, "face_det task create failed");
             det_task_handle = nullptr;
         }
@@ -615,6 +671,36 @@ void HalEsp32::captureKissFrame()
     snap_requested = true;
 }
 
+void HalEsp32::holdKissFrame(uint32_t frameId)
+{
+    if (snap_saving) {
+        return;  // previous photo still being written
+    }
+    if (snap_buf == nullptr) {
+        snap_buf = (uint8_t*)heap_caps_aligned_calloc(128, SNAP_SIZE, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (snap_buf == nullptr) {
+            ESP_LOGE(TAG, "snapshot buffer alloc failed");
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(ring_mutex);
+        for (int i = 0; ring_ok && i < RING_N; i++) {
+            if (ring_id[i] == frameId && frameId != 0) {
+                memcpy(snap_buf, ring_buf[i], SNAP_SIZE);
+                snap_ready = true;
+                snap_taken = true;
+                ESP_LOGI(TAG, "kiss photo: frame %lu (latest %lu)", (unsigned long)frameId,
+                         (unsigned long)(uint32_t)det_seq);
+                return;
+            }
+        }
+    }
+    ESP_LOGW(TAG, "kiss photo: frame %lu no longer kept (latest %lu), using the current frame",
+             (unsigned long)frameId, (unsigned long)(uint32_t)det_seq);
+    captureKissFrame();
+}
+
 void HalEsp32::saveKissFrame(const std::string& label)
 {
     if (photo_queue == nullptr) {
@@ -638,6 +724,140 @@ const uint8_t* HalEsp32::getKissFrame()
     return snap_taken ? snap_buf : nullptr;
 }
 
+/* ------------------------------ Photo review ------------------------------ */
+static bool has_jpg_ext(const char* name)
+{
+    size_t n = strlen(name);
+    return n > 4 && strcasecmp(name + n - 4, ".jpg") == 0;
+}
+
+static void list_jpgs(const char* dir_path, std::vector<std::string>& out)
+{
+    DIR* dir = opendir(dir_path);
+    if (dir == nullptr) {
+        return;
+    }
+    while (struct dirent* e = readdir(dir)) {
+        if (e->d_type == DT_REG && e->d_name[0] != '.' && has_jpg_ext(e->d_name)) {
+            out.push_back(std::string(dir_path) + "/" + e->d_name);
+        }
+    }
+    closedir(dir);
+}
+
+std::vector<std::string> HalEsp32::listKissPhotos()
+{
+    std::vector<std::string> files;
+    if (!kiss_sd_mount()) {
+        return files;
+    }
+    list_jpgs("/sd/kiss", files);  // photos saved before the photos/ folder existed
+    list_jpgs("/sd/kiss/photos", files);
+    // Names start with kiss_YYYYMMDD_HHMMSS, so sorting by file name is oldest first
+    std::sort(files.begin(), files.end(), [](const std::string& a, const std::string& b) {
+        return a.substr(a.rfind('/')) < b.substr(b.rfind('/'));
+    });
+    mclog::tagInfo(TAG, "review: {} photos", files.size());
+    return files;
+}
+
+// Review decode buffers (~2.3 MB PSRAM): only needed while reviewing, freed when Kiss mode turns on so the
+// frame ring has room
+static jpeg_decoder_handle_t decoder = nullptr;
+static uint8_t* in_buf               = nullptr;
+static size_t in_cap                 = 0;
+static uint8_t* out_buf              = nullptr;
+static size_t out_cap                = 0;
+
+static void review_buffers_free()
+{
+    if (in_buf) heap_caps_free(in_buf);
+    if (out_buf) heap_caps_free(out_buf);
+    in_buf  = nullptr;
+    out_buf = nullptr;
+    in_cap = out_cap = 0;
+}
+
+const uint8_t* HalEsp32::loadKissPhoto(const std::string& path, int& w, int& h)
+{
+    const size_t max_in = 512 * 1024;  // photos are ~150 KB
+
+    if (decoder == nullptr) {
+        jpeg_decode_engine_cfg_t eng = {.intr_priority = 0, .timeout_ms = 1000};
+        if (jpeg_new_decoder_engine(&eng, &decoder) != ESP_OK) {
+            ESP_LOGE(TAG, "jpeg decoder init failed");
+            return nullptr;
+        }
+    }
+    // Allocate (or retry) the buffers; never use them if missing
+    jpeg_decode_memory_alloc_cfg_t in_mem  = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
+    jpeg_decode_memory_alloc_cfg_t out_mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+    if (in_buf == nullptr) {
+        in_buf = (uint8_t*)jpeg_alloc_decoder_mem(max_in, &in_mem, &in_cap);
+    }
+    if (out_buf == nullptr) {
+        out_buf = (uint8_t*)jpeg_alloc_decoder_mem(CAMERA_WIDTH * CAMERA_HEIGHT * 2, &out_mem, &out_cap);
+    }
+    if (in_buf == nullptr || out_buf == nullptr) {
+        ESP_LOGE(TAG, "jpeg decoder buffers alloc failed, free PSRAM %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        return nullptr;
+    }
+    if (!kiss_sd_mount()) {
+        return nullptr;
+    }
+
+    uint32_t t0 = esp_timer_get_time() / 1000;
+    FILE* f     = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        ESP_LOGE(TAG, "review: can't open %s", path.c_str());
+        return nullptr;
+    }
+    size_t n = fread(in_buf, 1, in_cap, f);
+    fclose(f);
+    if (n == 0 || n >= in_cap) {
+        ESP_LOGE(TAG, "review: %s is empty or too big", path.c_str());
+        return nullptr;
+    }
+
+    jpeg_decode_picture_info_t info;
+    if (jpeg_decoder_get_info(in_buf, n, &info) != ESP_OK || info.width > CAMERA_WIDTH ||
+        info.height > CAMERA_HEIGHT) {
+        ESP_LOGE(TAG, "review: %s is not a photo this device can show", path.c_str());
+        return nullptr;
+    }
+    jpeg_decode_cfg_t cfg = {
+        .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+        .rgb_order     = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
+        .conv_std      = JPEG_YUV_RGB_CONV_STD_BT601,
+    };
+    uint32_t out_size = 0;
+    if (jpeg_decoder_process(decoder, &cfg, in_buf, n, out_buf, out_cap, &out_size) != ESP_OK) {
+        ESP_LOGE(TAG, "review: decode failed for %s", path.c_str());
+        return nullptr;
+    }
+    w = info.width;
+    h = info.height;
+
+    // Colour check for the log: mean R and B over a centre patch (skin and indoor light are usually R > B)
+    {
+        const uint16_t* px = (const uint16_t*)out_buf;
+        uint32_t r = 0, b = 0, cnt = 0;
+        for (int y = h / 4; y < h * 3 / 4; y += 8) {
+            for (int x = w / 4; x < w * 3 / 4; x += 8) {
+                uint16_t p = px[y * w + x];
+                r += (p >> 11) & 0x1F;
+                b += p & 0x1F;
+                cnt++;
+            }
+        }
+        ESP_LOGI(TAG, "review: %s %dx%d, %u bytes, %lu ms, mean R %lu B %lu", path.c_str(), w, h, (unsigned)n,
+                 (unsigned long)(esp_timer_get_time() / 1000 - t0), (unsigned long)(r / cnt),
+                 (unsigned long)(b / cnt));
+    }
+    return out_buf;
+}
+
 std::string HalEsp32::getLastKissPhoto()
 {
     std::lock_guard<std::mutex> lock(photo_mutex);
@@ -652,6 +872,12 @@ void HalEsp32::setKissSensingEnable(bool enable)
     }
     kiss_sensing_enabled = enable;
     preview_small        = enable;
+    if (enable) {
+        review_buffers_free();  // review is closed while Kiss mode is on
+        ring_alloc();
+    } else {
+        ring_release();
+    }
     if (!enable) {
         std::lock_guard<std::mutex> lock(visionData.mutex);
         visionData.faces.clear();
@@ -813,7 +1039,20 @@ void app_camera_display(void* arg)
                                                 .byte_swap      = false,
                                                 .mode           = PPA_TRANS_MODE_BLOCKING};
             if (ppa_do_scale_rotate_mirror(ppa_srm_handle, &det_config) == ESP_OK) {
-                det_buf_busy = true;
+                uint32_t seq = det_seq + 1;
+                {
+                    std::lock_guard<std::mutex> lock(ring_mutex);
+                    if (ring_ok) {
+                    int slot                         = seq % RING_N;
+                    ppa_srm_oper_config_t ring_config = srm_config;  // full size, mirrored like the preview
+                    ring_config.out.buffer           = ring_buf[slot];
+                    ring_config.out.buffer_size      = SNAP_SIZE;
+                    ring_id[slot] = ppa_do_scale_rotate_mirror(ppa_srm_handle, &ring_config) == ESP_OK ? seq : 0;
+                    }
+                }
+                det_seq        = seq;
+                det_handoff_ms = esp_timer_get_time() / 1000;
+                det_buf_busy   = true;
                 xSemaphoreGive(det_frame_sem);
             }
         }

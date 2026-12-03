@@ -194,7 +194,7 @@ public:
         std::mutex mutex;
         std::vector<FaceDet_t> faces;
         uint32_t timeMs  = 0;  // millis() of the frame the faces came from
-        uint32_t frameId = 0;  // increments on each inference result
+        uint32_t frameId = 0;  // id of the camera frame this result came from (increases)
         float fps        = 0;
     };
     VisionData_t visionData;
@@ -216,6 +216,12 @@ public:
     virtual void captureKissFrame()
     {
     }
+    // Keep a specific recent frame (by VisionData_t::frameId) as the kiss photo. The HAL keeps the last few
+    // analysed frames at full resolution; if that one is gone it falls back to the current frame.
+    virtual void holdKissFrame(uint32_t frameId)
+    {
+        captureKissFrame();
+    }
     virtual void saveKissFrame(const std::string& label)
     {
     }
@@ -234,6 +240,17 @@ public:
     virtual void printerWriteTicket(const std::string& head)
     {
         printerWrite(head);
+    }
+    // Photo review: paths of all kiss photos on the SD card, oldest first
+    virtual std::vector<std::string> listKissPhotos()
+    {
+        return {};
+    }
+    // Decode a photo to RGB565 (hardware JPEG decoder). Returns a buffer owned by the HAL, reused on the next
+    // call, or nullptr on failure.
+    virtual const uint8_t* loadKissPhoto(const std::string& path, int& w, int& h)
+    {
+        return nullptr;
     }
     // Name of the last photo written (empty if none), or an error note
     virtual std::string getLastKissPhoto()

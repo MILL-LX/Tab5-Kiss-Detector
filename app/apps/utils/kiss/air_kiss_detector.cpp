@@ -26,6 +26,8 @@ void AirKissDetector::reset()
     _pucker_active    = false;
     _pucker_too_long  = false;
     _pending_decision = false;
+    _pucker_started_evt = false;
+    _pucker_closed_evt  = false;
     _cooldown_until   = 0;
 }
 
@@ -108,8 +110,9 @@ void AirKissDetector::close_pucker(uint32_t t)
     _pucker_too_long = false;
     _low_frames      = 0;
     if (valid) {
-        _pending_decision = true;
-        _pucker_end_ms    = t;
+        _pending_decision  = true;
+        _pucker_end_ms     = t;
+        _pucker_closed_evt = true;
     }
 }
 
@@ -221,7 +224,14 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
             std::vector<float> m(recent.begin(), recent.end());
             std::sort(m.begin(), m.end());
             _out.ratio = m[m.size() / 2];
+            bool was_active = _pucker_active;
             on_ratio(frame_ms, _out.ratio);
+            // Kiss photo frame: the last frame where the raw (unsmoothed) ratio still showed the pucker, so the
+            // photo is taken just before the pucker ends rather than after it
+            float raw = recent.back();
+            if (_pucker_active && (!was_active || raw < puckerFactor * _out.baseline)) {
+                _out.photoFrameId = frame_id;
+            }
         } else {
             _low_frames = 0;
             if (_pucker_active) {
@@ -259,6 +269,13 @@ AirKissDetector::Event AirKissDetector::update(uint32_t nowMs, hal::HalBase::Vis
         _cooldown_until = nowMs + cooldownMs;
         mclog::tagInfo(_tag, "{} (pucker {}..{} ms)", heard ? "AIR KISS, confirmed" : "air kiss, silent",
                        _pucker_start_ms, _pucker_end_ms);
+    }
+
+    if (_pucker_closed_evt) {
+        _pucker_closed_evt = false;
+        if (event == Event::None) {
+            event = Event::PuckerEnd;
+        }
     }
 
     if (_pucker_started_evt) {
