@@ -947,10 +947,20 @@ private:
                 _heart_start   = now;
                 _heart_big     = true;
                 GetHAL()->setSpeakerVolume(100);  // the default 60% was inaudible in a room
-                audio::play_melody({84, 88, 91}, 0.15);  // rising C-E-G, two octaves up: the speaker barely plays below ~600 Hz
-                GetHAL()->saveKissFrame("confirmed");
-                show_still(now);
-                print_kiss_ticket(true, out.confirmedCount + out.silentCount);
+                {
+                    // Timing of each step: the UI froze for ~4 s after a kiss
+                    uint32_t t0 = GetHAL()->millis();
+                    audio::play_melody({84, 88, 91}, 0.15);  // rising C-E-G, two octaves up: the speaker barely plays below ~600 Hz
+                    uint32_t t1 = GetHAL()->millis();
+                    GetHAL()->saveKissFrame("confirmed");
+                    uint32_t t2 = GetHAL()->millis();
+                    show_still(now);
+                    uint32_t t3 = GetHAL()->millis();
+                    print_kiss_ticket(true, out.confirmedCount + out.silentCount);
+                    uint32_t t4 = GetHAL()->millis();
+                    mclog::tagInfo("panel-camera", "kiss handling: melody {} ms, save {} ms, still {} ms, ticket {} ms",
+                                   t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                }
                 break;
             case kiss::AirKissDetector::Event::Silent:
                 show_banner("Silent air kiss", COLOR_KISS, &lv_font_montserrat_38, now);
@@ -958,10 +968,20 @@ private:
                 _heart_start   = now;
                 _heart_big     = false;
                 GetHAL()->setSpeakerVolume(100);
-                audio::play_melody({88, 84}, 0.15);  // falling E-C, high enough for the small speaker
-                GetHAL()->saveKissFrame("silent");
-                show_still(now);
-                print_kiss_ticket(false, out.confirmedCount + out.silentCount);
+                {
+                    // Timing of each step: the UI froze for ~4 s after a kiss
+                    uint32_t t0 = GetHAL()->millis();
+                    audio::play_melody({88, 84}, 0.15);  // falling E-C, high enough for the small speaker
+                    uint32_t t1 = GetHAL()->millis();
+                    GetHAL()->saveKissFrame("silent");
+                    uint32_t t2 = GetHAL()->millis();
+                    show_still(now);
+                    uint32_t t3 = GetHAL()->millis();
+                    print_kiss_ticket(false, out.confirmedCount + out.silentCount);
+                    uint32_t t4 = GetHAL()->millis();
+                    mclog::tagInfo("panel-camera", "kiss handling: melody {} ms, save {} ms, still {} ms, ticket {} ms",
+                                   t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                }
                 break;
             case kiss::AirKissDetector::Event::PuckerStart:
                 show_banner("Pucker detected", 0xBBBBBB, &lv_font_montserrat_28, now);

@@ -146,7 +146,11 @@ void AirKissDetector::on_ratio(uint32_t t, float r)
     bool low = r < puckerFactor * b;
     if (_pucker_active) {
         if (t - _pucker_start_ms > maxPuckerMs) {
+            // Held too long to be a kiss (or the baseline went stale and it never reads as released): drop it now
+            // rather than waiting for a release, which left detection stuck for 18 s once
             _pucker_too_long = true;
+            close_pucker(t);
+            return;
         }
         // Released when the smoothed width has been back near rest for releaseFrames frames in a row (the raw
         // lip width flickers back to rest on single frames during a held pucker); the kiss time is the first
