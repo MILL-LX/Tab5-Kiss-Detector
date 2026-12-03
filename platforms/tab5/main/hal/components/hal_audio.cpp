@@ -15,11 +15,18 @@
 #include <mutex>
 #include <algorithm>
 #include <cstdlib>
+#include <atomic>
+#include <cmath>
+#include <esp_timer.h>
 #include <audio_player.h>
 
 static const char* TAG = "audio";
 
 static uint8_t _current_speaker_volume = 60;
+
+// Held while the speaker is being reconfigured/written, so the kiss mic listener pauses during tones
+static std::mutex _codec_play_mutex;
+static std::atomic<uint32_t> _last_play_end_ms{0};
 
 void HalEsp32::setSpeakerVolume(uint8_t volume)
 {
@@ -65,12 +72,16 @@ void _audio_play_task(void* param)
             _audio_task_data.is_audio_playing = true;
             _audio_task_data.mutex.unlock();
 
-            bsp_codec_config_t* codec_handle = bsp_get_codec_handle();
-            codec_handle->set_volume(_current_speaker_volume);
-            codec_handle->i2s_reconfig_clk_fn(48000, 16, I2S_SLOT_MODE_STEREO);
-            codec_handle->i2s_write(_audio_task_data.audio_data.data(),
-                                    _audio_task_data.audio_data.size() * sizeof(uint16_t), &bytes_written,
-                                    portMAX_DELAY);
+            {
+                std::lock_guard<std::mutex> play_lock(_codec_play_mutex);
+                bsp_codec_config_t* codec_handle = bsp_get_codec_handle();
+                codec_handle->set_volume(_current_speaker_volume);
+                codec_handle->i2s_reconfig_clk_fn(48000, 16, I2S_SLOT_MODE_STEREO);
+                codec_handle->i2s_write(_audio_task_data.audio_data.data(),
+                                        _audio_task_data.audio_data.size() * sizeof(uint16_t), &bytes_written,
+                                        portMAX_DELAY);
+                _last_play_end_ms = esp_timer_get_time() / 1000;
+            }
 
             _audio_task_data.mutex.lock();
             _audio_task_data.is_audio_playing = false;
@@ -266,6 +277,154 @@ hal::HalBase::MicTestState_t HalEsp32::getHeadphoneMicRecordTestState()
 {
     std::lock_guard<std::mutex> lock(_rec_test_data.mutex);
     return _rec_test_data.state;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                         Kiss sensing: smack listener                        */
+/* -------------------------------------------------------------------------- */
+// Reads 20 ms chunks of [MIC-L, AEC, MIC-R, MIC-HP], high-passes (L+R)/2 at ~300 Hz, tracks the noise floor,
+// and reports short bursts (>= 12 dB over floor right after a quiet frame, over within ~150 ms) as smacks.
+static std::atomic<bool> _kiss_listen_enabled{false};
+static TaskHandle_t _kiss_listen_task = nullptr;
+
+static constexpr int KL_FRAMES          = 960;  // 20 ms at 48 kHz
+static constexpr int KL_CH              = 4;
+static constexpr float KL_ONSET_DB      = 12.0f;
+static constexpr float KL_QUIET_DB      = 6.0f;
+static constexpr int KL_MAX_BURST_CHUNK = 8;     // onset chunk + up to 7 more = 160 ms
+static constexpr uint32_t KL_POST_TONE_MS = 200;
+
+static void _kiss_listen_task_fn(void* param)
+{
+    mclog::tagInfo(TAG, "kiss mic listener start");
+    std::vector<int16_t> buf(KL_FRAMES * KL_CH);
+    bsp_codec_config_t* codec_handle = bsp_get_codec_handle();
+
+    const float hp_a = 0.9623f;  // RC / (RC + dt), fc = 300 Hz, fs = 48 kHz
+    float hp_y = 0, hp_x_prev = 0;
+    float floor_db      = -1;
+    float prev_level_db = 0;
+    bool in_burst       = false;
+    int burst_chunks    = 0;
+    uint32_t burst_onset_ms = 0;
+    uint32_t log_time       = 0;
+    bool was_paused         = false;
+
+    while (true) {
+        if (!_kiss_listen_enabled) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            in_burst = false;
+            continue;
+        }
+
+        size_t bytes_read = 0;
+        bool paused       = false;
+        {
+            std::unique_lock<std::mutex> lock(_codec_play_mutex, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                paused = true;  // a tone is playing
+            } else {
+                uint32_t now = esp_timer_get_time() / 1000;
+                uint32_t last_end = _last_play_end_ms;
+                if (last_end != 0 && now - last_end < KL_POST_TONE_MS) {
+                    paused = true;
+                }
+                codec_handle->set_in_gain(80);
+                codec_handle->i2s_read((char*)buf.data(), buf.size() * sizeof(int16_t), &bytes_read, portMAX_DELAY);
+            }
+        }
+
+        if (paused != was_paused) {
+            was_paused = paused;
+            std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+            GetHAL()->audioEvents.paused = paused;
+        }
+        if (paused) {
+            in_burst = false;
+            if (bytes_read == 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            continue;
+        }
+
+        uint32_t chunk_ms = esp_timer_get_time() / 1000;
+
+        // Energy of high-passed (L+R)/2 and of the AEC (speaker loopback) channel
+        double acc = 0, aec_acc = 0;
+        for (int i = 0; i < KL_FRAMES; i++) {
+            float x = 0.5f * ((float)buf[i * KL_CH + 0] + (float)buf[i * KL_CH + 2]);
+            hp_y    = hp_a * (hp_y + x - hp_x_prev);
+            hp_x_prev = x;
+            acc += hp_y * hp_y;
+            float a = buf[i * KL_CH + 1];
+            aec_acc += a * a;
+        }
+        float level_db = 10.0f * log10f((float)(acc / KL_FRAMES) + 1.0f);
+        float aec_db   = 10.0f * log10f((float)(aec_acc / KL_FRAMES) + 1.0f);
+        bool speaker_active = aec_db > 55.0f;  // ~560 rms on the loopback channel
+
+        if (floor_db < 0) {
+            floor_db = level_db;
+        }
+
+        if (!speaker_active) {
+            if (!in_burst) {
+                if (level_db >= floor_db + KL_ONSET_DB && prev_level_db < floor_db + KL_QUIET_DB) {
+                    in_burst       = true;
+                    burst_chunks   = 1;
+                    burst_onset_ms = chunk_ms - 20;
+                }
+            } else {
+                burst_chunks++;
+                if (level_db < floor_db + KL_QUIET_DB) {
+                    in_burst = false;
+                    if (burst_chunks <= KL_MAX_BURST_CHUNK) {
+                        mclog::tagInfo(TAG, "smack @{} ({} ms, floor {:.1f} dB)", burst_onset_ms,
+                                       (burst_chunks - 1) * 20, floor_db);
+                        std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+                        auto& q = GetHAL()->audioEvents.smackTimesMs;
+                        q.push_back(burst_onset_ms);
+                        while (q.size() > 16) {
+                            q.pop_front();
+                        }
+                    }
+                } else if (burst_chunks > KL_MAX_BURST_CHUNK + 50) {
+                    in_burst = false;  // long sound (speech, music): give up and let the floor follow
+                }
+            }
+
+            // Noise floor: drops quickly, rises slowly (not while a burst is in progress)
+            if (level_db < floor_db) {
+                floor_db += 0.3f * (level_db - floor_db);
+            } else if (!in_burst) {
+                floor_db += 0.01f * (level_db - floor_db);
+            }
+        }
+        prev_level_db = level_db;
+
+        {
+            std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+            GetHAL()->audioEvents.levelDb = level_db;
+            GetHAL()->audioEvents.floorDb = floor_db;
+        }
+
+        if (chunk_ms - log_time > 3000) {
+            log_time = chunk_ms;
+            mclog::tagInfo(TAG, "mic level {:.1f} dB, floor {:.1f} dB, aec {:.1f} dB", level_db, floor_db, aec_db);
+        }
+    }
+}
+
+void kiss_mic_listener_set_enable(bool enable)
+{
+    if (enable && _kiss_listen_task == nullptr) {
+        xTaskCreatePinnedToCore(_kiss_listen_task_fn, "kiss_mic", 8 * 1024, nullptr, 4, &_kiss_listen_task, 0);
+    }
+    _kiss_listen_enabled = enable;
+    if (!enable) {
+        std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+        GetHAL()->audioEvents.smackTimesMs.clear();
+    }
 }
 
 /* -------------------------------------------------------------------------- */

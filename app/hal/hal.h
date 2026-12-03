@@ -11,6 +11,7 @@
 #include <lvgl.h>
 #include <mutex>
 #include <vector>
+#include <deque>
 
 /**
  * @brief Hardware abstraction layer
@@ -178,6 +179,54 @@ public:
     virtual bool isCameraCapturing()
     {
         return false;
+    }
+
+    /* ------------------------------ Kiss sensing ------------------------------ */
+    // Face detections in camera-frame pixels (1280x720), already mirrored to match the preview
+    struct FaceDet_t {
+        float x = 0, y = 0, w = 0, h = 0, score = 0;
+        float kp[5][2] = {};  // 5 keypoints as reported by the model (order not assumed)
+        // Lip extent measured from lip colour around the mouth keypoints (camera-frame px)
+        bool lipValid = false;
+        float lipW = 0, lipH = 0;
+    };
+    struct VisionData_t {
+        std::mutex mutex;
+        std::vector<FaceDet_t> faces;
+        uint32_t timeMs  = 0;  // millis() of the frame the faces came from
+        uint32_t frameId = 0;  // increments on each inference result
+        float fps        = 0;
+    };
+    VisionData_t visionData;
+
+    struct AudioEvents_t {
+        std::mutex mutex;
+        std::deque<uint32_t> smackTimesMs;  // onset times of detected smacks
+        float levelDb = 0, floorDb = 0;
+        bool paused   = false;  // listener paused (tone playing)
+    };
+    AudioEvents_t audioEvents;
+
+    // Starts/stops face inference on camera frames and the mic smack listener
+    virtual void setKissSensingEnable(bool enable)
+    {
+    }
+    // Kiss photo: grab the current (mirrored) camera frame into a snapshot buffer, then later encode it as a
+    // JPEG and write it to the SD card (/sd/kiss/). Saving happens in the background.
+    virtual void captureKissFrame()
+    {
+    }
+    virtual void saveKissFrame(const std::string& label)
+    {
+    }
+    // Serial (ESC/POS) printer on Port A: raw bytes, non-blocking
+    virtual void printerWrite(const std::string& data)
+    {
+    }
+    // Name of the last photo written (empty if none), or an error note
+    virtual std::string getLastKissPhoto()
+    {
+        return "";
     }
 
     /* ---------------------------------- USB-A --------------------------------- */

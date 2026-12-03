@@ -10,6 +10,11 @@
 #include <smooth_ui_toolkit.h>
 #include <smooth_lvgl.h>
 #include <apps/utils/audio/audio.h>
+#include <apps/utils/kiss/air_kiss_detector.h>
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <string>
 
 using namespace launcher_view;
 using namespace smooth_ui_toolkit;
@@ -37,6 +42,7 @@ public:
 
         if (!_is_camera_closing) {
             _is_camera_closing = true;
+            set_kiss_mode(false);
             _camera_canvas->setOpa(0);
             _label_msg->setText("Closing Camera ...");
             GetHAL()->stopCameraCapture();
@@ -83,6 +89,11 @@ public:
             GetHAL()->startCameraCapture(_camera_canvas->get());
             _is_camera_opened = true;
             _camera_canvas->setOpa(255);
+            create_kiss_ui();
+        }
+
+        if (_kiss_mode) {
+            update_kiss_ui();
         }
     }
 
@@ -97,6 +108,376 @@ private:
     bool _is_camera_opened    = false;
     bool _is_camera_minimized = true;
     bool _is_camera_closing   = false;
+
+    /* ------------------------------- Kiss mode ------------------------------- */
+    bool _kiss_mode = false;
+    kiss::AirKissDetector _detector;
+    lv_obj_t* _btn_kiss       = nullptr;
+    lv_obj_t* _btn_kiss_label = nullptr;
+    lv_obj_t* _kiss_layer     = nullptr;  // everything below is a child of this
+    lv_obj_t* _face_box       = nullptr;
+    lv_obj_t* _mouth_dot[2]   = {nullptr, nullptr};
+    lv_obj_t* _hud            = nullptr;
+    lv_obj_t* _icon_cam       = nullptr;
+    lv_obj_t* _icon_mic       = nullptr;
+    lv_obj_t* _label_state    = nullptr;
+    lv_obj_t* _bar_pucker     = nullptr;
+    lv_obj_t* _bar_sound      = nullptr;
+    lv_obj_t* _label_counts   = nullptr;
+    lv_obj_t* _banner         = nullptr;
+    lv_obj_t* _heart          = nullptr;
+    uint32_t _banner_until    = 0;
+    uint32_t _heart_start     = 0;
+    bool _heart_big           = false;
+    uint32_t _cam_lit_until   = 0;
+    uint32_t _mic_lit_until   = 0;
+    uint32_t _last_smack_seen = 0;
+
+    static constexpr uint32_t COLOR_KISS = 0xFF4F8B;
+    static constexpr uint32_t COLOR_DIM  = 0x5A5A5A;
+
+    static lv_obj_t* make_plain(lv_obj_t* parent)
+    {
+        lv_obj_t* o = lv_obj_create(parent);
+        lv_obj_remove_style_all(o);
+        lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+        return o;
+    }
+
+    static lv_obj_t* make_label(lv_obj_t* parent, const lv_font_t* font, uint32_t color, const char* text)
+    {
+        lv_obj_t* l = lv_label_create(parent);
+        lv_obj_set_style_text_font(l, font, 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+        lv_label_set_text(l, text);
+        return l;
+    }
+
+    static lv_obj_t* make_bar(lv_obj_t* parent, uint32_t color)
+    {
+        lv_obj_t* b = lv_bar_create(parent);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(b, 220, 14);
+        lv_bar_set_range(b, 0, 100);
+        lv_obj_set_style_bg_color(b, lv_color_hex(0x303030), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(b, lv_color_hex(color), LV_PART_INDICATOR);
+        return b;
+    }
+
+    static void on_kiss_btn_clicked(lv_event_t* e)
+    {
+        auto* self = static_cast<CameraWindow*>(lv_event_get_user_data(e));
+        self->set_kiss_mode(!self->_kiss_mode);
+    }
+
+    void create_kiss_ui()
+    {
+        lv_obj_t* canvas = _camera_canvas->get();
+
+        // Toggle button (always visible on the preview)
+        _btn_kiss = lv_button_create(canvas);
+        lv_obj_set_size(_btn_kiss, 190, 56);
+        lv_obj_align(_btn_kiss, LV_ALIGN_BOTTOM_RIGHT, -16, -16);
+        lv_obj_set_style_radius(_btn_kiss, 28, 0);
+        lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
+        lv_obj_set_style_shadow_width(_btn_kiss, 0, 0);
+        lv_obj_add_event_cb(_btn_kiss, on_kiss_btn_clicked, LV_EVENT_CLICKED, this);
+        _btn_kiss_label = make_label(_btn_kiss, &lv_font_montserrat_20, 0xF4F3F3, "Kiss mode");
+        lv_obj_center(_btn_kiss_label);
+
+        // Overlay layer, same size as the canvas, never takes touches
+        _kiss_layer = make_plain(canvas);
+        lv_obj_set_size(_kiss_layer, lv_pct(100), lv_pct(100));
+        lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_background(_kiss_layer);
+
+        _face_box = make_plain(_kiss_layer);
+        lv_obj_set_style_border_width(_face_box, 3, 0);
+        lv_obj_set_style_border_color(_face_box, lv_color_hex(0x7FD1FF), 0);
+        lv_obj_set_style_radius(_face_box, 10, 0);
+        lv_obj_add_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
+
+        for (auto& dot : _mouth_dot) {
+            dot = make_plain(_kiss_layer);
+            lv_obj_set_size(dot, 14, 14);
+            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(dot, lv_color_hex(COLOR_KISS), 0);
+            lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // HUD: signal icons, state, meters, counts
+        _hud = make_plain(_kiss_layer);
+        lv_obj_set_size(_hud, 430, 236);
+        lv_obj_set_pos(_hud, 16, 16);
+        lv_obj_set_style_bg_color(_hud, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(_hud, LV_OPA_60, 0);
+        lv_obj_set_style_radius(_hud, 14, 0);
+        lv_obj_set_style_pad_all(_hud, 14, 0);
+
+        _icon_cam = make_label(_hud, &lv_font_montserrat_36, COLOR_DIM, LV_SYMBOL_VIDEO);
+        lv_obj_set_pos(_icon_cam, 0, 0);
+        _icon_mic = make_label(_hud, &lv_font_montserrat_36, COLOR_DIM, LV_SYMBOL_AUDIO);
+        lv_obj_set_pos(_icon_mic, 64, 0);
+        _label_state = make_label(_hud, &lv_font_montserrat_18, 0xF4F3F3, "");
+        lv_obj_set_pos(_label_state, 120, 10);
+
+        lv_obj_t* l = make_label(_hud, &lv_font_montserrat_16, 0xBBBBBB, "Pucker");
+        lv_obj_set_pos(l, 0, 52);
+        _bar_pucker = make_bar(_hud, COLOR_KISS);
+        lv_obj_set_pos(_bar_pucker, 0, 74);
+        l = make_label(_hud, &lv_font_montserrat_16, 0xBBBBBB, "Sound");
+        lv_obj_set_pos(l, 0, 96);
+        _bar_sound = make_bar(_hud, 0x7FD1FF);
+        lv_obj_set_pos(_bar_sound, 0, 118);
+        _label_counts = make_label(_hud, &lv_font_montserrat_16, 0xF4F3F3, "");
+        lv_obj_set_pos(_label_counts, 0, 144);
+
+        // Result banner
+        _banner = make_label(_kiss_layer, &lv_font_montserrat_44, COLOR_KISS, "");
+        lv_obj_align(_banner, LV_ALIGN_TOP_MID, 0, 40);
+        lv_obj_set_style_bg_color(_banner, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(_banner, LV_OPA_50, 0);
+        lv_obj_set_style_pad_hor(_banner, 24, 0);
+        lv_obj_set_style_pad_ver(_banner, 8, 0);
+        lv_obj_set_style_radius(_banner, 16, 0);
+        lv_obj_add_flag(_banner, LV_OBJ_FLAG_HIDDEN);
+
+        // Heart burst: two circles and a rotated square
+        _heart = make_plain(_kiss_layer);
+        lv_obj_set_size(_heart, 160, 150);
+        lv_obj_align(_heart, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_transform_pivot_x(_heart, 80, 0);
+        lv_obj_set_style_transform_pivot_y(_heart, 75, 0);
+        lv_obj_add_flag(_heart, LV_OBJ_FLAG_HIDDEN);
+        for (int i = 0; i < 2; i++) {
+            lv_obj_t* c = make_plain(_heart);
+            lv_obj_set_size(c, 84, 84);
+            lv_obj_set_pos(c, i == 0 ? 8 : 68, 10);
+            lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(c, lv_color_hex(COLOR_KISS), 0);
+        }
+        lv_obj_t* sq = make_plain(_heart);
+        lv_obj_set_size(sq, 84, 84);
+        lv_obj_set_pos(sq, 38, 40);
+        lv_obj_set_style_bg_opa(sq, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(sq, lv_color_hex(COLOR_KISS), 0);
+        lv_obj_set_style_transform_pivot_x(sq, 42, 0);
+        lv_obj_set_style_transform_pivot_y(sq, 42, 0);
+        lv_obj_set_style_transform_rotation(sq, 450, 0);
+    }
+
+    void set_kiss_mode(bool on)
+    {
+        if (on == _kiss_mode || _btn_kiss == nullptr) {
+            return;
+        }
+        _kiss_mode = on;
+        mclog::tagInfo(_tag, "kiss mode {}", on);
+        GetHAL()->setKissSensingEnable(on);
+        if (on) {
+            _detector.reset();
+            {
+                std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+                _last_smack_seen = GetHAL()->audioEvents.smackTimesMs.empty()
+                                       ? 0
+                                       : GetHAL()->audioEvents.smackTimesMs.back();
+            }
+            // Full screen so the face is drawn 1:1 over the preview
+            _is_camera_minimized = false;
+            update_camera_canvas();
+            // Test ticket: checks printer wiring and baud without needing a kiss. Plain text first, so it
+            // prints even if the printer ignores the ESC commands
+            {
+                char stamp[32] = "";
+                time_t now_t   = time(nullptr);
+                struct tm tm_now;
+                localtime_r(&now_t, &tm_now);
+                strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+                std::string t = "Kiss detector ready\n";
+                t += stamp;
+                t += "\n\n\n\n";
+                GetHAL()->printerWrite(t);
+            }
+            lv_obj_remove_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(_btn_kiss_label, "Kiss mode: ON");
+            lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
+        } else {
+            lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(_btn_kiss_label, "Kiss mode");
+            lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
+        }
+    }
+
+    // Camera-frame (1280x720) point to canvas-local coordinates (the image is centered in the canvas)
+    void frame_to_canvas(float fx, float fy, int32_t& x, int32_t& y)
+    {
+        int32_t cw = lv_obj_get_width(_camera_canvas->get());
+        int32_t ch = lv_obj_get_height(_camera_canvas->get());
+        x          = (int32_t)fx - (1280 - cw) / 2;
+        y          = (int32_t)fy - (720 - ch) / 2;
+    }
+
+    void show_banner(const char* text, uint32_t color, const lv_font_t* font, uint32_t now)
+    {
+        lv_label_set_text(_banner, text);
+        lv_obj_set_style_text_color(_banner, lv_color_hex(color), 0);
+        lv_obj_set_style_text_font(_banner, font, 0);
+        lv_obj_remove_flag(_banner, LV_OBJ_FLAG_HIDDEN);
+        _banner_until = now + 1800;
+    }
+
+    // ESC/POS ticket for a detected kiss
+    void print_kiss_ticket(bool confirmed, int total)
+    {
+        char stamp[32] = "";
+        time_t now_t   = time(nullptr);
+        struct tm tm_now;
+        localtime_r(&now_t, &tm_now);
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+
+        // Command bytes contain 0x00, so build them byte by byte (a string literal would stop at the NUL)
+        std::string t;
+        auto cmd = [&t](std::initializer_list<uint8_t> bytes) {
+            for (uint8_t b : bytes) t.push_back((char)b);
+        };
+        cmd({0x1B, 0x40});        // ESC @      init
+        cmd({0x1B, 0x61, 0x01});  // ESC a 1    centre
+        cmd({0x1B, 0x21, 0x38});  // ESC ! 0x38 bold + double height + double width (Adafruit printer print mode)
+        t += confirmed ? "AIR KISS!\n" : "Silent air kiss\n";
+        cmd({0x1B, 0x21, 0x00});  // normal print mode
+        t += confirmed ? "seen + heard\n" : "seen\n";
+        t += stamp;
+        t += "\n";
+        char line[32];
+        snprintf(line, sizeof(line), "Kiss #%d\n", total);
+        t += line;
+        cmd({0x1B, 0x64, 0x04});  // ESC d 4    feed 4 lines
+        GetHAL()->printerWrite(t);
+    }
+
+    void update_kiss_ui()
+    {
+        uint32_t now = GetHAL()->millis();
+        auto event   = _detector.update(now, GetHAL()->visionData, GetHAL()->audioEvents);
+        auto& out    = _detector.output();
+
+        // Any new smack flashes the mic icon right away
+        {
+            std::lock_guard<std::mutex> lock(GetHAL()->audioEvents.mutex);
+            auto& q = GetHAL()->audioEvents.smackTimesMs;
+            if (!q.empty() && q.back() != _last_smack_seen) {
+                _last_smack_seen = q.back();
+                _mic_lit_until   = now + 700;
+            }
+        }
+
+        switch (event) {
+            case kiss::AirKissDetector::Event::Confirmed:
+                show_banner("Air kiss!", COLOR_KISS, &lv_font_montserrat_44, now);
+                _cam_lit_until = now + 1800;
+                _mic_lit_until = now + 1800;
+                _heart_start   = now;
+                _heart_big     = true;
+                audio::play_melody({72, 76, 79}, 0.12);  // rising C-E-G
+                GetHAL()->saveKissFrame("confirmed");
+                print_kiss_ticket(true, out.confirmedCount + out.silentCount);
+                break;
+            case kiss::AirKissDetector::Event::Silent:
+                show_banner("Silent air kiss", COLOR_KISS, &lv_font_montserrat_38, now);
+                _cam_lit_until = now + 1800;
+                _heart_start   = now;
+                _heart_big     = false;
+                audio::play_melody({64, 67}, 0.1);  // softer, lower two-note
+                GetHAL()->saveKissFrame("silent");
+                print_kiss_ticket(false, out.confirmedCount + out.silentCount);
+                break;
+            case kiss::AirKissDetector::Event::PuckerStart:
+                show_banner("Pucker detected", 0xBBBBBB, &lv_font_montserrat_28, now);
+                GetHAL()->captureKissFrame();  // photo is kept only if this pucker becomes a kiss
+                _cam_lit_until = now + 1200;
+                break;
+            case kiss::AirKissDetector::Event::SmackOnly:
+                show_banner("Smack heard", 0xBBBBBB, &lv_font_montserrat_28, now);
+                _mic_lit_until = now + 1200;
+                break;
+            default:
+                break;
+        }
+
+        // Face box and mouth corners
+        if (out.hasFace) {
+            int32_t x, y;
+            frame_to_canvas(out.face.x, out.face.y, x, y);
+            lv_obj_set_pos(_face_box, x, y);
+            lv_obj_set_size(_face_box, (int32_t)out.face.w, (int32_t)out.face.h);
+            lv_obj_set_style_border_color(
+                _face_box,
+                lv_color_hex(out.state == kiss::AirKissDetector::State::Pucker ? COLOR_KISS : 0x7FD1FF), 0);
+            lv_obj_remove_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
+            const kiss::AirKissDetector::Point* m[2] = {&out.mouthL, &out.mouthR};
+            for (int i = 0; i < 2; i++) {
+                frame_to_canvas(m[i]->x, m[i]->y, x, y);
+                lv_obj_set_pos(_mouth_dot[i], x - 7, y - 7);
+                lv_obj_remove_flag(_mouth_dot[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        } else {
+            lv_obj_add_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(_mouth_dot[0], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(_mouth_dot[1], LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // Meters
+        lv_bar_set_value(_bar_pucker, (int32_t)(out.puckerLevel * 100), LV_ANIM_OFF);
+        lv_bar_set_value(_bar_sound, out.micPaused ? 0 : (int32_t)(out.soundLevel * 100), LV_ANIM_OFF);
+
+        // Signal icons: camera lit while puckering or after a kiss, mic lit after a smack
+        bool cam_lit = out.state == kiss::AirKissDetector::State::Pucker || now < _cam_lit_until;
+        bool mic_lit = now < _mic_lit_until;
+        lv_obj_set_style_text_color(_icon_cam, lv_color_hex(cam_lit ? COLOR_KISS : COLOR_DIM), 0);
+        lv_obj_set_style_text_color(_icon_mic, lv_color_hex(mic_lit ? COLOR_KISS : COLOR_DIM), 0);
+
+        const char* state_text = "";
+        switch (out.state) {
+            case kiss::AirKissDetector::State::NoFace: state_text = "No face"; break;
+            case kiss::AirKissDetector::State::Calibrating: state_text = "Relax face..."; break;
+            case kiss::AirKissDetector::State::Watching: state_text = "Watching"; break;
+            case kiss::AirKissDetector::State::Pucker: state_text = "Pucker!"; break;
+            case kiss::AirKissDetector::State::Cooldown: state_text = "Got it"; break;
+        }
+        lv_label_set_text(_label_state, state_text);
+        std::string photo = GetHAL()->getLastKissPhoto();
+        // Use libc snprintf: LVGL's built-in printf has no float support, which shifts the following args
+        char counts[160];
+        snprintf(counts, sizeof(counts), "Kisses: %d (%d silent)\nFace det: %.1f fps\n%s%s",
+                 out.confirmedCount + out.silentCount, out.silentCount, out.fps, photo.empty() ? "" : "Photo: ",
+                 photo.c_str());
+        lv_label_set_text(_label_counts, counts);
+
+        // Banner timeout
+        if (_banner_until != 0 && now >= _banner_until) {
+            _banner_until = 0;
+            lv_obj_add_flag(_banner, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        // Heart burst animation (0.9 s)
+        if (_heart_start != 0) {
+            float p = (now - _heart_start) / 900.0f;
+            if (p >= 1.0f) {
+                _heart_start = 0;
+                lv_obj_add_flag(_heart, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                float max_scale = _heart_big ? 2.2f : 1.4f;
+                int32_t scale   = (int32_t)(256 * (0.4f + p * (max_scale - 0.4f)));
+                lv_obj_set_style_transform_scale(_heart, scale, 0);
+                lv_obj_set_style_opa(_heart, (lv_opa_t)(255 * (1.0f - p * p)), 0);
+                lv_obj_remove_flag(_heart, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
 
     void update_camera_canvas()
     {

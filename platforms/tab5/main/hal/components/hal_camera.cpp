@@ -29,6 +29,17 @@
 #include "driver/ppa.h"
 #include "imlib.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
+#include <atomic>
+#include <cmath>
+#include <algorithm>
+#include "human_face_detect.hpp"
+#include "driver/jpeg_encode.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <ctime>
+#include <string>
 
 #define CAMERA_WIDTH  1280
 #define CAMERA_HEIGHT 720
@@ -211,7 +222,402 @@ errout:
     return ret;
 }
 
-// static HumanFaceDetect* human_face_detector;
+/* ------------------------------ Kiss sensing ------------------------------ */
+// Every Nth camera frame is scaled 0.25x (1280x720 -> 320x180, mirrored like the preview) by the PPA
+// into a small buffer and handed to an inference task on core 0 through a 1-slot handoff.
+#define DET_W           640
+#define DET_H           360
+#define DET_SCALE       2
+#define DET_FRAME_EVERY 1
+
+static std::atomic<bool> kiss_sensing_enabled{false};
+static std::atomic<bool> det_buf_busy{false};
+static uint8_t* det_buf                = nullptr;
+static const size_t det_buf_size       = DET_W * DET_H * 2;  // RGB565, 460800 = 3600 * 128
+static SemaphoreHandle_t det_frame_sem = nullptr;
+static TaskHandle_t det_task_handle    = nullptr;
+
+extern void kiss_mic_listener_set_enable(bool enable);
+
+
+// Measure lip width/height from colour inside a box around the mouth keypoints of the detection image.
+// Lips are redder relative to green than skin: threshold (r - g) with Otsu inside the box, then take the
+// contiguous run of lip columns/rows around the mouth centre.
+static void measure_lips(const uint16_t* img, int img_w, int img_h, hal::HalBase::FaceDet_t& f)
+{
+    // Keypoints are in camera px; work in detection px
+    float px[5], py[5];
+    for (int i = 0; i < 5; i++) {
+        px[i] = f.kp[i][0] / DET_SCALE;
+        py[i] = f.kp[i][1] / DET_SCALE;
+    }
+    int idx[5] = {0, 1, 2, 3, 4};
+    std::sort(idx, idx + 5, [&](int a, int b) { return py[a] < py[b]; });
+    float ex = px[idx[1]] - px[idx[0]], ey = py[idx[1]] - py[idx[0]];
+    float d  = sqrtf(ex * ex + ey * ey);
+    if (d < 12) {
+        return;
+    }
+    float cx = 0.5f * (px[idx[3]] + px[idx[4]]);
+    float cy = 0.5f * (py[idx[3]] + py[idx[4]]);
+    int x0 = std::max(0, (int)(cx - 0.9f * d)), x1 = std::min(img_w - 1, (int)(cx + 0.9f * d));
+    int y0 = std::max(0, (int)(cy - 0.45f * d)), y1 = std::min(img_h - 1, (int)(cy + 0.5f * d));
+    int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (bw < 8 || bh < 6) {
+        return;
+    }
+
+    static std::vector<uint8_t> av;
+    av.resize(bw * bh);
+    int hist[256] = {0};
+    for (int y = 0; y < bh; y++) {
+        const uint16_t* row = img + (y0 + y) * img_w + x0;
+        for (int x = 0; x < bw; x++) {
+            uint16_t v = row[x];
+            int r      = ((v >> 11) & 0x1F) << 3;
+            int g      = ((v >> 5) & 0x3F) << 2;
+            int a      = (r - g + 256) >> 1;  // 0..255
+            av[y * bw + x] = (uint8_t)a;
+            hist[a]++;
+        }
+    }
+    // Otsu threshold
+    int total = bw * bh;
+    double sum = 0;
+    for (int i = 0; i < 256; i++) sum += (double)i * hist[i];
+    double sumB = 0, best = -1;
+    int wB = 0, thr = 128;
+    for (int t = 0; t < 256; t++) {
+        wB += hist[t];
+        if (wB == 0) continue;
+        int wF = total - wB;
+        if (wF == 0) break;
+        sumB += (double)t * hist[t];
+        double mB = sumB / wB, mF = (sum - sumB) / wF;
+        double between = (double)wB * wF * (mB - mF) * (mB - mF);
+        if (between > best) {
+            best = between;
+            thr  = t;
+        }
+    }
+
+    static std::vector<int> colc, rowc;
+    colc.assign(bw, 0);
+    rowc.assign(bh, 0);
+    int lip_px = 0;
+    for (int y = 0; y < bh; y++) {
+        for (int x = 0; x < bw; x++) {
+            if (av[y * bw + x] > thr) {
+                colc[x]++;
+                rowc[y]++;
+                lip_px++;
+            }
+        }
+    }
+    float frac = (float)lip_px / total;
+    if (frac < 0.03f || frac > 0.6f) {
+        return;
+    }
+
+    auto run_extent = [](const std::vector<int>& c, int centre, int min_count) -> int {
+        int n = c.size();
+        centre = std::clamp(centre, 0, n - 1);
+        // nearest lip bin to the centre
+        int start = -1;
+        for (int k = 0; k < n && start < 0; k++) {
+            if (centre - k >= 0 && c[centre - k] >= min_count) start = centre - k;
+            else if (centre + k < n && c[centre + k] >= min_count) start = centre + k;
+        }
+        if (start < 0) return 0;
+        int lo = start, hi = start, gap = 0;
+        for (int i = start - 1; i >= 0; i--) {
+            if (c[i] >= min_count) { lo = i; gap = 0; } else if (++gap > 2) break;
+        }
+        gap = 0;
+        for (int i = start + 1; i < n; i++) {
+            if (c[i] >= min_count) { hi = i; gap = 0; } else if (++gap > 2) break;
+        }
+        return hi - lo + 1;
+    };
+    int maxc = *std::max_element(colc.begin(), colc.end());
+    int maxr = *std::max_element(rowc.begin(), rowc.end());
+    int w    = run_extent(colc, (int)cx - x0, std::max(2, maxc / 5));
+    int h    = run_extent(rowc, (int)cy - y0, std::max(2, maxr / 5));
+    if (w < 4 || h < 2 || w >= bw - 1) {
+        return;
+    }
+    f.lipValid = true;
+    f.lipW     = w * DET_SCALE;
+    f.lipH     = h * DET_SCALE;
+}
+
+static void face_inference_task(void* arg)
+{
+    mclog::tagInfo(TAG, "face inference task start");
+    HumanFaceDetect* detector = new HumanFaceDetect();
+    uint32_t fps_window_start = 0;
+    int fps_count             = 0;
+    bool logged_kp_order      = false;
+
+    while (true) {
+        if (xSemaphoreTake(det_frame_sem, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        uint32_t frame_time = esp_timer_get_time() / 1000;
+
+        dl::image::img_t img = {
+            .data     = det_buf,
+            .width    = DET_W,
+            .height   = DET_H,
+            .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE,
+        };
+        auto& results = detector->run(img);
+
+        std::vector<hal::HalBase::FaceDet_t> faces;
+        for (auto& r : results) {
+            if (r.box.size() < 4) {
+                continue;
+            }
+            hal::HalBase::FaceDet_t f;
+            f.x     = r.box[0] * DET_SCALE;
+            f.y     = r.box[1] * DET_SCALE;
+            f.w     = (r.box[2] - r.box[0]) * DET_SCALE;
+            f.h     = (r.box[3] - r.box[1]) * DET_SCALE;
+            f.score = r.score;
+            for (int k = 0; k < 5 && (size_t)(k * 2 + 1) < r.keypoint.size(); k++) {
+                f.kp[k][0] = r.keypoint[k * 2] * DET_SCALE;
+                f.kp[k][1] = r.keypoint[k * 2 + 1] * DET_SCALE;
+            }
+            if (!logged_kp_order && r.keypoint.size() >= 10) {
+                logged_kp_order = true;
+                ESP_LOGI(TAG, "face kp (det px): (%d,%d) (%d,%d) (%d,%d) (%d,%d) (%d,%d) box %d,%d,%d,%d score %.2f",
+                         r.keypoint[0], r.keypoint[1], r.keypoint[2], r.keypoint[3], r.keypoint[4], r.keypoint[5],
+                         r.keypoint[6], r.keypoint[7], r.keypoint[8], r.keypoint[9], r.box[0], r.box[1], r.box[2],
+                         r.box[3], r.score);
+            }
+            measure_lips((const uint16_t*)det_buf, DET_W, DET_H, f);
+            faces.push_back(f);
+        }
+
+        det_buf_busy = false;
+
+        uint32_t now = esp_timer_get_time() / 1000;
+        fps_count++;
+        float fps = -1;
+        if (fps_window_start == 0) {
+            fps_window_start = now;
+        } else if (now - fps_window_start >= 2000) {
+            fps              = fps_count * 1000.0f / (now - fps_window_start);
+            fps_window_start = now;
+            fps_count        = 0;
+            ESP_LOGI(TAG, "face det %.1f fps, %d face(s), last run %lu ms", fps, (int)faces.size(),
+                     (unsigned long)(now - frame_time));
+        }
+
+        {
+            auto& vd = GetHAL()->visionData;
+            std::lock_guard<std::mutex> lock(vd.mutex);
+            vd.faces  = std::move(faces);
+            vd.timeMs = frame_time;
+            vd.frameId++;
+            if (fps >= 0) {
+                vd.fps = fps;
+            }
+        }
+
+        // Let lower priority work (and the idle task) on core 0 breathe
+        vTaskDelay(1);
+    }
+}
+
+static void ensure_face_inference_ready()
+{
+    if (det_buf == nullptr) {
+        det_buf = (uint8_t*)heap_caps_aligned_calloc(128, det_buf_size, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (det_buf == nullptr) {
+            ESP_LOGE(TAG, "det buf alloc failed");
+            return;
+        }
+    }
+    if (det_frame_sem == nullptr) {
+        det_frame_sem = xSemaphoreCreateBinary();
+    }
+    if (det_task_handle == nullptr) {
+        // Internal-RAM stack: model loading touches flash, which asserts if the stack is in PSRAM
+        ESP_LOGI(TAG, "free internal heap before face_det task: %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        if (xTaskCreatePinnedToCore(face_inference_task, "face_det", 24 * 1024, NULL, 2, &det_task_handle, 0) != pdPASS) {
+            ESP_LOGE(TAG, "face_det task create failed");
+            det_task_handle = nullptr;
+        }
+    }
+}
+
+/* ------------------------------- Kiss photos ------------------------------ */
+// captureKissFrame() asks the camera loop to PPA-copy the next frame (mirrored, like the preview) into a
+// snapshot buffer. saveKissFrame() hands that snapshot to a writer task on core 0, which encodes it with the
+// P4's hardware JPEG encoder and writes /sd/kiss/kiss_YYYYMMDD_HHMMSS_<label>.jpg.
+#define SNAP_SIZE (CAMERA_WIDTH * CAMERA_HEIGHT * 2)  // RGB565, 1843200 = 14400 * 128
+
+static std::atomic<bool> snap_requested{false};
+static std::atomic<bool> snap_ready{false};
+static std::atomic<bool> snap_saving{false};
+static uint8_t* snap_buf             = nullptr;
+static QueueHandle_t photo_queue     = nullptr;  // holds a label (char[24])
+static std::mutex photo_mutex;
+static std::string last_photo;
+
+static void set_last_photo(const std::string& s)
+{
+    std::lock_guard<std::mutex> lock(photo_mutex);
+    last_photo = s;
+}
+
+static void kiss_photo_task(void* arg)
+{
+    jpeg_encoder_handle_t encoder = nullptr;
+    jpeg_encode_engine_cfg_t eng_cfg = {.intr_priority = 0, .timeout_ms = 500};
+    if (jpeg_new_encoder_engine(&eng_cfg, &encoder) != ESP_OK) {
+        ESP_LOGE(TAG, "jpeg encoder init failed");
+        set_last_photo("JPEG encoder failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    jpeg_encode_memory_alloc_cfg_t out_mem = {.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER};
+    size_t out_cap   = 0;
+    uint8_t* out_buf = (uint8_t*)jpeg_alloc_encoder_mem(512 * 1024, &out_mem, &out_cap);
+
+    bool mounted = false;
+    char label[24];
+
+    while (true) {
+        if (xQueueReceive(photo_queue, label, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (!snap_ready || out_buf == nullptr) {
+            snap_saving = false;
+            continue;
+        }
+
+        if (!mounted) {
+            esp_err_t err = bsp_sdcard_init((char*)"/sd", 5);
+            mounted       = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
+            if (!mounted) {
+                ESP_LOGE(TAG, "sd card mount failed: %s", esp_err_to_name(err));
+                // ESP_FAIL = card answered but has no FAT filesystem (exFAT cards are not supported by IDF)
+                set_last_photo(err == ESP_FAIL ? "SD card not FAT32" : "No SD card");
+                snap_saving = false;
+                continue;
+            }
+            mkdir("/sd/kiss", 0775);
+        }
+        jpeg_encode_cfg_t cfg = {
+            .height        = CAMERA_HEIGHT,
+            .width         = CAMERA_WIDTH,
+            .src_type      = JPEG_ENCODE_IN_FORMAT_RGB565,
+            .sub_sample    = JPEG_DOWN_SAMPLING_YUV420,
+            .image_quality = 85,
+        };
+        uint32_t jpg_size = 0;
+        uint32_t t0       = esp_timer_get_time() / 1000;
+        esp_err_t err     = jpeg_encoder_process(encoder, &cfg, snap_buf, SNAP_SIZE, out_buf, out_cap, &jpg_size);
+        snap_ready        = false;
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "jpeg encode failed: %s", esp_err_to_name(err));
+            set_last_photo("JPEG encode failed");
+            snap_saving = false;
+            continue;
+        }
+
+        // Name by wall-clock time (system time is synced from the RTC at boot): kiss_YYYYMMDD_HHMMSS_<label>.jpg,
+        // with a _2, _3... suffix if two kisses land in the same second
+        char stamp[24];
+        time_t now_t = time(nullptr);
+        struct tm now_tm;
+        localtime_r(&now_t, &now_tm);
+        strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &now_tm);
+        char path[80];
+        snprintf(path, sizeof(path), "/sd/kiss/kiss_%s_%s.jpg", stamp, label);
+        struct stat st;
+        for (int n = 2; stat(path, &st) == 0 && n < 100; n++) {
+            snprintf(path, sizeof(path), "/sd/kiss/kiss_%s_%s_%d.jpg", stamp, label, n);
+        }
+        FILE* f = fopen(path, "wb");
+        if (f == nullptr) {
+            ESP_LOGE(TAG, "open %s failed", path);
+            set_last_photo("SD write failed");
+            mounted = false;  // card may have been removed: remount next time
+            bsp_sdcard_deinit((char*)"/sd");
+            snap_saving = false;
+            continue;
+        }
+        size_t written = fwrite(out_buf, 1, jpg_size, f);
+        fclose(f);
+        uint32_t t1 = esp_timer_get_time() / 1000;
+        if (written != jpg_size) {
+            ESP_LOGE(TAG, "short write %s", path);
+            set_last_photo("SD write failed");
+        } else {
+            ESP_LOGI(TAG, "saved %s (%lu bytes, %lu ms)", path, (unsigned long)jpg_size, (unsigned long)(t1 - t0));
+            set_last_photo(path + 9);  // drop "/sd/kiss/"
+        }
+        snap_saving = false;
+    }
+}
+
+void HalEsp32::captureKissFrame()
+{
+    if (snap_saving) {
+        return;  // previous photo still being written
+    }
+    if (snap_buf == nullptr) {
+        snap_buf = (uint8_t*)heap_caps_aligned_calloc(128, SNAP_SIZE, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        if (snap_buf == nullptr) {
+            ESP_LOGE(TAG, "snapshot buffer alloc failed");
+            return;
+        }
+    }
+    snap_ready     = false;
+    snap_requested = true;
+}
+
+void HalEsp32::saveKissFrame(const std::string& label)
+{
+    if (photo_queue == nullptr) {
+        photo_queue = xQueueCreate(1, 24);
+        xTaskCreatePinnedToCore(kiss_photo_task, "kiss_photo", 6 * 1024, NULL, 1, NULL, 0);
+    }
+    if (!snap_ready || snap_saving) {
+        ESP_LOGW(TAG, "no kiss frame to save");
+        return;
+    }
+    char buf[24] = {0};
+    strncpy(buf, label.c_str(), sizeof(buf) - 1);
+    snap_saving = true;
+    if (xQueueSend(photo_queue, buf, 0) != pdTRUE) {
+        snap_saving = false;
+    }
+}
+
+std::string HalEsp32::getLastKissPhoto()
+{
+    std::lock_guard<std::mutex> lock(photo_mutex);
+    return last_photo;
+}
+
+void HalEsp32::setKissSensingEnable(bool enable)
+{
+    mclog::tagInfo(TAG, "kiss sensing: {}", enable);
+    if (enable) {
+        ensure_face_inference_ready();
+    }
+    kiss_sensing_enabled = enable;
+    if (!enable) {
+        std::lock_guard<std::mutex> lock(visionData.mutex);
+        visionData.faces.clear();
+    }
+    kiss_mic_listener_set_enable(enable);
+}
+
 static bool cam_is_initial = false;
 static cam_t* camera       = NULL;
 
@@ -281,7 +687,8 @@ void app_camera_display(void* arg)
     };
     ESP_ERROR_CHECK(ppa_register_client(&ppa_srm_config, &ppa_srm_handle));
 
-    int task_control = 0;
+    int task_control       = 0;
+    uint32_t frame_counter = 0;
     while (1) {
         memset(&buf, 0, sizeof(buf));
         buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -314,13 +721,69 @@ void app_camera_display(void* arg)
                                             .rgb_swap       = false,
                                             .byte_swap      = false,
                                             .mode           = PPA_TRANS_MODE_BLOCKING};
-        ppa_do_scale_rotate_mirror(ppa_srm_handle, &srm_config);
 
-        // auto detect_results = human_face_detector->run(dl_img); // format: hwc
+        // Kiss photo snapshot (full resolution, mirrored like the preview)
+        if (snap_requested && snap_buf != nullptr && !snap_saving) {
+            ppa_srm_oper_config_t snap_config = srm_config;
+            snap_config.out.buffer            = snap_buf;
+            snap_config.out.buffer_size       = SNAP_SIZE;
+            if (ppa_do_scale_rotate_mirror(ppa_srm_handle, &snap_config) == ESP_OK) {
+                snap_ready = true;
+            }
+            snap_requested = false;
+        }
 
-        bsp_display_lock(0);
-        lv_canvas_set_buffer(camera_canvas, img_show->data, CAMERA_WIDTH, CAMERA_HEIGHT, LV_COLOR_FORMAT_RGB565);
-        bsp_display_unlock();
+        // Kiss sensing: downscale (and mirror, like the preview) every Nth frame for face detection
+        frame_counter++;
+        {
+            static uint32_t cam_fps_t0 = 0, cam_fps_n = 0;
+            uint32_t t = esp_timer_get_time() / 1000;
+            cam_fps_n++;
+            if (cam_fps_t0 == 0) cam_fps_t0 = t;
+            if (t - cam_fps_t0 >= 5000) {
+                ESP_LOGI(TAG, "camera loop %.1f fps", cam_fps_n * 1000.0f / (t - cam_fps_t0));
+                cam_fps_t0 = t;
+                cam_fps_n  = 0;
+            }
+        }
+        if (kiss_sensing_enabled && det_buf != nullptr && (frame_counter % DET_FRAME_EVERY) == 0 && !det_buf_busy) {
+            ppa_srm_oper_config_t det_config = {.in             = {.buffer         = camera->buffer[buf.index],
+                                                                   .pic_w          = 1280,
+                                                                   .pic_h          = 720,
+                                                                   .block_w        = 1280,
+                                                                   .block_h        = 720,
+                                                                   .block_offset_x = 0,
+                                                                   .block_offset_y = 0,
+                                                                   .srm_cm         = PPA_SRM_COLOR_MODE_RGB565},
+                                                .out            = {.buffer         = det_buf,
+                                                                   .buffer_size    = det_buf_size,
+                                                                   .pic_w          = DET_W,
+                                                                   .pic_h          = DET_H,
+                                                                   .block_offset_x = 0,
+                                                                   .block_offset_y = 0,
+                                                                   .srm_cm         = PPA_SRM_COLOR_MODE_RGB565},
+                                                .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+                                                .scale_x        = 1.0f / DET_SCALE,
+                                                .scale_y        = 1.0f / DET_SCALE,
+                                                .mirror_x       = true,
+                                                .mirror_y       = false,
+                                                .rgb_swap       = false,
+                                                .byte_swap      = false,
+                                                .mode           = PPA_TRANS_MODE_BLOCKING};
+            if (ppa_do_scale_rotate_mirror(ppa_srm_handle, &det_config) == ESP_OK) {
+                det_buf_busy = true;
+                xSemaphoreGive(det_frame_sem);
+            }
+        }
+
+        // Preview: in kiss mode don't wait for LVGL (a full-screen render takes ~200 ms); skip the preview
+        // update if the display is busy so face detection keeps getting frames. The PPA write happens under
+        // the display lock so LVGL never renders a half-written frame.
+        if (bsp_display_lock(kiss_sensing_enabled ? 1 : 0)) {
+            ppa_do_scale_rotate_mirror(ppa_srm_handle, &srm_config);
+            lv_canvas_set_buffer(camera_canvas, img_show->data, CAMERA_WIDTH, CAMERA_HEIGHT, LV_COLOR_FORMAT_RGB565);
+            bsp_display_unlock();
+        }
 
         if (ioctl(camera->fd, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "failed to free video frame");
@@ -339,7 +802,7 @@ void app_camera_display(void* arg)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(kiss_sensing_enabled ? 2 : 10));
     }
 
     ESP_LOGI(TAG, "task exit");

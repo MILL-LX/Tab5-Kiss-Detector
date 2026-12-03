@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cstdio>
 /*
  * SPDX-FileCopyrightText: 2025 M5Stack Technology CO LTD
  *
@@ -85,6 +87,7 @@ void HalEsp32::init()
     rx8130.initBat();
     clearRtcIrq();
     update_system_time();
+    fix_rtc_if_invalid();
 
     mclog::tagInfo(_tag, "display init");
     bsp_reset_tp();
@@ -254,6 +257,34 @@ void HalEsp32::setRtcTime(tm time)
     delay(50);
 
     update_system_time();
+}
+
+// If the RTC is clearly wrong (before this firmware was built, or more than a year after), set it to the build
+// time. Kiss photos are named by timestamp, so a sane clock matters. Build time is the host's local time.
+void HalEsp32::fix_rtc_if_invalid()
+{
+    static const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4]               = {0};
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+    sscanf(__DATE__, "%3s %d %d", mon, &day, &year);
+    sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
+    const char* p = strstr(months, mon);
+    if (p == nullptr || year < 2024) {
+        return;
+    }
+    struct tm build = {};
+    build.tm_year   = year - 1900;
+    build.tm_mon    = (p - months) / 3;
+    build.tm_mday   = day;
+    build.tm_hour   = hh;
+    build.tm_min    = mm;
+    build.tm_sec    = ss;
+    time_t build_t  = mktime(&build);
+    time_t now_t    = time(nullptr);
+    if (now_t < build_t || now_t > build_t + 366 * 24 * 3600) {
+        mclog::tagWarn(_tag, "rtc time looks invalid, setting it to firmware build time");
+        setRtcTime(build);
+    }
 }
 
 void HalEsp32::update_system_time()

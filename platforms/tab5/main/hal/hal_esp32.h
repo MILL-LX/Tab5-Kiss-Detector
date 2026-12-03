@@ -57,6 +57,11 @@ public:
     void startCameraCapture(lv_obj_t* imgCanvas) override;
     void stopCameraCapture() override;
     bool isCameraCapturing() override;
+    void setKissSensingEnable(bool enable) override;
+    void captureKissFrame() override;
+    void saveKissFrame(const std::string& label) override;
+    std::string getLastKissPhoto() override;
+    void printerWrite(const std::string& data) override;
 
     void setSpeakerVolume(uint8_t volume) override;
     uint8_t getSpeakerVolume() override;
@@ -96,6 +101,7 @@ private:
     bool wifi_init();
     void imu_init();
     void update_system_time();
+    void fix_rtc_if_invalid();
 
     uint8_t _current_lcd_brightness = 100;
     bool _charge_qc_enable          = false;
