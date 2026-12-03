@@ -12,6 +12,14 @@
 #include <mooncake_log.h>
 #include <driver/uart.h>
 #include <mutex>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <dirent.h>
+#include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
 
 #define PRINTER_UART      UART_NUM_2  // UART1 is the RS-485 port
 #define PRINTER_TX_PIN    54
@@ -57,4 +65,178 @@ void HalEsp32::printerWrite(const std::string& data)
     }
     int n = uart_write_bytes(PRINTER_UART, data.data(), data.size());
     mclog::tagInfo(TAG, "sent {} bytes", n);
+}
+
+/* ------------------------------ Kiss stories ------------------------------ */
+// Each kiss ticket gets the text of a random file from /sd/kiss/stories appended. Reading the card and
+// printing a long story both take time, so tickets are queued to a background task.
+
+#define PRINTER_COLUMNS   32     // characters per line in the printer's normal font
+#define STORY_MAX_BYTES   4096   // longer files are cut off
+#define LINE_PRINT_MS     120    // let the printer keep up (no flow control): pause after each line
+
+bool kiss_sd_mount();  // hal_camera.cpp
+
+static QueueHandle_t ticket_queue = nullptr;  // holds std::string* (ticket head)
+
+// The printer's built-in font is ASCII-only here, so map UTF-8 to ASCII: accented Latin letters lose their
+// accents (Portuguese stays readable: "coração" -> "coracao"), common punctuation becomes its ASCII twin,
+// anything else is dropped
+static std::string to_printable(const std::string& in)
+{
+    // U+00C0..U+00FF without accents
+    static const char* latin1 =
+        "AAAAAAACEEEEIIII"   // C0-CF
+        "DNOOOOOxOUUUUYPs"   // D0-DF
+        "aaaaaaaceeeeiiii"   // E0-EF
+        "dnooooo/ouuuuypy";  // F0-FF
+    std::string out;
+    for (size_t i = 0; i < in.size();) {
+        unsigned char c = in[i];
+        uint32_t cp;
+        int len;
+        if (c < 0x80) { cp = c; len = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+        else { i++; continue; }
+        if (i + len > in.size()) break;
+        for (int k = 1; k < len; k++) cp = (cp << 6) | (in[i + k] & 0x3F);
+        i += len;
+
+        if (cp == '\n' || (cp >= 0x20 && cp < 0x7F)) out.push_back((char)cp);
+        else if (cp == '\t') out.push_back(' ');
+        else if (cp >= 0xC0 && cp <= 0xFF) {
+            if (cp == 0xC6) out += "AE";
+            else if (cp == 0xE6) out += "ae";
+            else if (cp == 0xDF) out += "ss";
+            else out.push_back(latin1[cp - 0xC0]);
+        }
+        else if (cp == 0x2018 || cp == 0x2019) out += "'";
+        else if (cp == 0x201C || cp == 0x201D || cp == 0xAB || cp == 0xBB) out += "\"";
+        else if (cp == 0x2013 || cp == 0x2014) out += "-";
+        else if (cp == 0x2026) out += "...";
+        else if (cp == 0xA0) out += " ";
+        else if (cp == 0xBA) out += "o";   // numero ordinal: 1º
+        else if (cp == 0xAA) out += "a";   // 1ª
+        else if (cp == 0x20AC) out += "EUR";
+    }
+    return out;
+}
+
+// Word-wrap to the printer width so words aren't split mid-way
+static std::vector<std::string> wrap_lines(const std::string& text)
+{
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t nl         = text.find('\n', start);
+        std::string para  = text.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        std::string line;
+        size_t p = 0;
+        while (p < para.size()) {
+            size_t sp        = para.find(' ', p);
+            std::string word = para.substr(p, sp == std::string::npos ? std::string::npos : sp - p);
+            p                = (sp == std::string::npos) ? para.size() : sp + 1;
+            while (word.size() > PRINTER_COLUMNS) {  // very long word: hard split
+                if (!line.empty()) { lines.push_back(line); line.clear(); }
+                lines.push_back(word.substr(0, PRINTER_COLUMNS));
+                word = word.substr(PRINTER_COLUMNS);
+            }
+            if (line.empty()) line = word;
+            else if (line.size() + 1 + word.size() <= PRINTER_COLUMNS) line += " " + word;
+            else { lines.push_back(line); line = word; }
+        }
+        lines.push_back(line);
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    while (!lines.empty() && lines.back().empty()) lines.pop_back();
+    return lines;
+}
+
+static std::string random_story()
+{
+    if (!kiss_sd_mount()) {
+        return "";
+    }
+    std::vector<std::string> files;
+    DIR* dir = opendir("/sd/kiss/stories");
+    if (dir == nullptr) {
+        return "";
+    }
+    while (struct dirent* e = readdir(dir)) {
+        // Skip hidden files, including the "._name" files macOS writes next to every file it copies
+        if (e->d_type == DT_REG && e->d_name[0] != '.') {
+            files.push_back(e->d_name);
+        }
+    }
+    closedir(dir);
+    if (files.empty()) {
+        mclog::tagInfo(TAG, "no story files in /sd/kiss/stories");
+        return "";
+    }
+    const std::string& name = files[esp_random() % files.size()];
+    std::string path        = "/sd/kiss/stories/" + name;
+    FILE* f                 = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        mclog::tagError(TAG, "can't open {}", path);
+        return "";
+    }
+    std::string text(STORY_MAX_BYTES, '\0');
+    size_t n = fread(text.data(), 1, STORY_MAX_BYTES, f);
+    fclose(f);
+    text.resize(n);
+    if (text.size() >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF) {
+        text.erase(0, 3);  // UTF-8 byte order mark
+    }
+    mclog::tagInfo(TAG, "story: {} ({} of {} files)", name, n, files.size());
+    return text;
+}
+
+static void ticket_task(void* arg)
+{
+    std::string* head = nullptr;
+    while (true) {
+        if (xQueueReceive(ticket_queue, &head, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        std::string story = to_printable(random_story());
+        {
+            std::lock_guard<std::mutex> lock(printer_mutex);
+            if (printer_init()) {
+                uart_write_bytes(PRINTER_UART, head->data(), head->size());
+                uart_wait_tx_done(PRINTER_UART, pdMS_TO_TICKS(2000));
+                vTaskDelay(pdMS_TO_TICKS(LINE_PRINT_MS * 6));  // the header's big lines take longer to print
+                int lines = 0;
+                if (!story.empty()) {
+                    uart_write_bytes(PRINTER_UART, "\n", 1);
+                    for (auto& line : wrap_lines(story)) {
+                        std::string l = line + "\n";
+                        uart_write_bytes(PRINTER_UART, l.data(), l.size());
+                        uart_wait_tx_done(PRINTER_UART, pdMS_TO_TICKS(500));
+                        vTaskDelay(pdMS_TO_TICKS(LINE_PRINT_MS));
+                        lines++;
+                    }
+                }
+                const char feed[] = {0x1B, 0x64, 0x04};  // ESC d 4: feed 4 lines so the ticket clears the cutter
+                uart_write_bytes(PRINTER_UART, feed, sizeof(feed));
+                mclog::tagInfo(TAG, "ticket sent: {} byte header + {} story lines", head->size(), lines);
+            }
+        }
+        delete head;
+    }
+}
+
+void HalEsp32::printerWriteTicket(const std::string& head)
+{
+    if (ticket_queue == nullptr) {
+        ticket_queue = xQueueCreate(4, sizeof(std::string*));
+        xTaskCreatePinnedToCore(ticket_task, "ticket", 8 * 1024, nullptr, 1, nullptr, 0);
+    }
+    auto* job = new std::string(head);
+    if (xQueueSend(ticket_queue, &job, 0) != pdTRUE) {
+        mclog::tagWarn(TAG, "ticket queue full, dropped");
+        delete job;
+    }
 }

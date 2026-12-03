@@ -32,6 +32,7 @@
 #include "freertos/semphr.h"
 #include "freertos/idf_additions.h"
 #include <atomic>
+#include <mutex>
 #include <cmath>
 #include <algorithm>
 #include "human_face_detect.hpp"
@@ -455,10 +456,18 @@ static void ensure_face_inference_ready()
 /* ------------------------------- Kiss photos ------------------------------ */
 // captureKissFrame() asks the camera loop to PPA-copy the next frame (mirrored, like the preview) into a
 // snapshot buffer. saveKissFrame() hands that snapshot to a writer task on core 0, which encodes it with the
-// P4's hardware JPEG encoder and writes /sd/kiss/kiss_YYYYMMDD_HHMMSS_<label>.jpg.
+// P4's hardware JPEG encoder and writes /sd/kiss/photos/kiss_YYYYMMDD_HHMMSS_<label>.jpg.
 #define SNAP_SIZE (CAMERA_WIDTH * CAMERA_HEIGHT * 2)  // RGB565, 1843200 = 14400 * 128
 
+// In Kiss mode the live preview is a small corner view (the UI shows kiss photos big instead), so LVGL
+// renders ~1/7 of the pixels per frame and the camera loop / face detection run faster
+#define PREVIEW_SMALL_W     480
+#define PREVIEW_SMALL_H     270
+#define PREVIEW_SMALL_SCALE 0.375f  // 1280x720 -> 480x270
+static std::atomic<bool> preview_small{false};
+
 static std::atomic<bool> snap_requested{false};
+static std::atomic<bool> snap_taken{false};  // snap_buf holds a frame
 static std::atomic<bool> snap_ready{false};
 static std::atomic<bool> snap_saving{false};
 static uint8_t* snap_buf             = nullptr;
@@ -470,6 +479,40 @@ static void set_last_photo(const std::string& s)
 {
     std::lock_guard<std::mutex> lock(photo_mutex);
     last_photo = s;
+}
+
+// SD card, shared by the photo writer and the printer's story picker. Layout:
+//   /sd/kiss/photos/   kiss photos (written here)
+//   /sd/kiss/stories/  text files, one is picked at random for each kiss ticket
+static std::mutex sd_mutex;
+static bool sd_mounted = false;
+static esp_err_t sd_mount_err = ESP_OK;
+
+bool kiss_sd_mount()
+{
+    std::lock_guard<std::mutex> lock(sd_mutex);
+    if (!sd_mounted) {
+        esp_err_t err = bsp_sdcard_init((char*)"/sd", 5);
+        sd_mounted    = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
+        sd_mount_err  = err;
+        if (!sd_mounted) {
+            ESP_LOGE(TAG, "sd card mount failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        mkdir("/sd/kiss", 0775);
+        mkdir("/sd/kiss/photos", 0775);
+        mkdir("/sd/kiss/stories", 0775);
+    }
+    return true;
+}
+
+void kiss_sd_unmount()  // after a write error: the card may have been removed, remount next time
+{
+    std::lock_guard<std::mutex> lock(sd_mutex);
+    if (sd_mounted) {
+        bsp_sdcard_deinit((char*)"/sd");
+        sd_mounted = false;
+    }
 }
 
 static void kiss_photo_task(void* arg)
@@ -486,7 +529,6 @@ static void kiss_photo_task(void* arg)
     size_t out_cap   = 0;
     uint8_t* out_buf = (uint8_t*)jpeg_alloc_encoder_mem(512 * 1024, &out_mem, &out_cap);
 
-    bool mounted = false;
     char label[24];
 
     while (true) {
@@ -498,17 +540,11 @@ static void kiss_photo_task(void* arg)
             continue;
         }
 
-        if (!mounted) {
-            esp_err_t err = bsp_sdcard_init((char*)"/sd", 5);
-            mounted       = (err == ESP_OK || err == ESP_ERR_INVALID_STATE);
-            if (!mounted) {
-                ESP_LOGE(TAG, "sd card mount failed: %s", esp_err_to_name(err));
-                // ESP_FAIL = card answered but has no FAT filesystem (exFAT cards are not supported by IDF)
-                set_last_photo(err == ESP_FAIL ? "SD card not FAT32" : "No SD card");
-                snap_saving = false;
-                continue;
-            }
-            mkdir("/sd/kiss", 0775);
+        if (!kiss_sd_mount()) {
+            // ESP_FAIL = card answered but has no FAT filesystem (exFAT cards are not supported by IDF)
+            set_last_photo(sd_mount_err == ESP_FAIL ? "SD card not FAT32" : "No SD card");
+            snap_saving = false;
+            continue;
         }
         jpeg_encode_cfg_t cfg = {
             .height        = CAMERA_HEIGHT,
@@ -536,17 +572,16 @@ static void kiss_photo_task(void* arg)
         localtime_r(&now_t, &now_tm);
         strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &now_tm);
         char path[80];
-        snprintf(path, sizeof(path), "/sd/kiss/kiss_%s_%s.jpg", stamp, label);
+        snprintf(path, sizeof(path), "/sd/kiss/photos/kiss_%s_%s.jpg", stamp, label);
         struct stat st;
         for (int n = 2; stat(path, &st) == 0 && n < 100; n++) {
-            snprintf(path, sizeof(path), "/sd/kiss/kiss_%s_%s_%d.jpg", stamp, label, n);
+            snprintf(path, sizeof(path), "/sd/kiss/photos/kiss_%s_%s_%d.jpg", stamp, label, n);
         }
         FILE* f = fopen(path, "wb");
         if (f == nullptr) {
             ESP_LOGE(TAG, "open %s failed", path);
             set_last_photo("SD write failed");
-            mounted = false;  // card may have been removed: remount next time
-            bsp_sdcard_deinit((char*)"/sd");
+            kiss_sd_unmount();
             snap_saving = false;
             continue;
         }
@@ -558,7 +593,7 @@ static void kiss_photo_task(void* arg)
             set_last_photo("SD write failed");
         } else {
             ESP_LOGI(TAG, "saved %s (%lu bytes, %lu ms)", path, (unsigned long)jpg_size, (unsigned long)(t1 - t0));
-            set_last_photo(path + 9);  // drop "/sd/kiss/"
+            set_last_photo(path + 16);  // drop "/sd/kiss/photos/"
         }
         snap_saving = false;
     }
@@ -598,6 +633,11 @@ void HalEsp32::saveKissFrame(const std::string& label)
     }
 }
 
+const uint8_t* HalEsp32::getKissFrame()
+{
+    return snap_taken ? snap_buf : nullptr;
+}
+
 std::string HalEsp32::getLastKissPhoto()
 {
     std::lock_guard<std::mutex> lock(photo_mutex);
@@ -611,6 +651,7 @@ void HalEsp32::setKissSensingEnable(bool enable)
         ensure_face_inference_ready();
     }
     kiss_sensing_enabled = enable;
+    preview_small        = enable;
     if (!enable) {
         std::lock_guard<std::mutex> lock(visionData.mutex);
         visionData.faces.clear();
@@ -729,6 +770,7 @@ void app_camera_display(void* arg)
             snap_config.out.buffer_size       = SNAP_SIZE;
             if (ppa_do_scale_rotate_mirror(ppa_srm_handle, &snap_config) == ESP_OK) {
                 snap_ready = true;
+                snap_taken = true;
             }
             snap_requested = false;
         }
@@ -780,8 +822,19 @@ void app_camera_display(void* arg)
         // update if the display is busy so face detection keeps getting frames. The PPA write happens under
         // the display lock so LVGL never renders a half-written frame.
         if (bsp_display_lock(kiss_sensing_enabled ? 1 : 0)) {
-            ppa_do_scale_rotate_mirror(ppa_srm_handle, &srm_config);
-            lv_canvas_set_buffer(camera_canvas, img_show->data, CAMERA_WIDTH, CAMERA_HEIGHT, LV_COLOR_FORMAT_RGB565);
+            if (preview_small) {
+                srm_config.out.pic_w = PREVIEW_SMALL_W;
+                srm_config.out.pic_h = PREVIEW_SMALL_H;
+                srm_config.scale_x   = PREVIEW_SMALL_SCALE;
+                srm_config.scale_y   = PREVIEW_SMALL_SCALE;
+                ppa_do_scale_rotate_mirror(ppa_srm_handle, &srm_config);
+                lv_canvas_set_buffer(camera_canvas, img_show->data, PREVIEW_SMALL_W, PREVIEW_SMALL_H,
+                                     LV_COLOR_FORMAT_RGB565);
+            } else {
+                ppa_do_scale_rotate_mirror(ppa_srm_handle, &srm_config);
+                lv_canvas_set_buffer(camera_canvas, img_show->data, CAMERA_WIDTH, CAMERA_HEIGHT,
+                                     LV_COLOR_FORMAT_RGB565);
+            }
             bsp_display_unlock();
         }
 

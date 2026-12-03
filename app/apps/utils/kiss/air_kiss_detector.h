@@ -63,7 +63,7 @@ public:
     uint32_t minPuckerMs      = 100;
     uint32_t maxPuckerMs      = 4000;
     uint32_t smackWindowMs    = 500;
-    uint32_t cooldownMs       = 2000;
+    uint32_t cooldownMs       = 1000;
     uint32_t baselineWindowMs = 3000;
     uint32_t faceLostMs       = 600;
 

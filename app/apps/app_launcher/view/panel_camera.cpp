@@ -13,6 +13,8 @@
 #include <apps/utils/kiss/air_kiss_detector.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
 #include <ctime>
 #include <string>
 
@@ -115,6 +117,11 @@ private:
     kiss::AirKissDetector _detector;
     lv_obj_t* _btn_kiss       = nullptr;
     lv_obj_t* _btn_kiss_label = nullptr;
+    lv_obj_t* _still          = nullptr;  // last kiss photo, shown big for a few seconds
+    lv_image_dsc_t _still_dsc = {};
+    uint8_t* _still_buf       = nullptr;
+    uint32_t _still_until     = 0;
+    lv_obj_t* _prompt         = nullptr;  // "Blow a kiss" when no photo is showing
     lv_obj_t* _btn_time       = nullptr;  // "Set time" (hidden in Kiss mode)
     lv_obj_t* _time_panel     = nullptr;  // date/time picker, created on demand
     lv_obj_t* _time_roller[5] = {};       // year, month, day, hour, minute
@@ -138,6 +145,13 @@ private:
     uint32_t _last_smack_seen = 0;
 
     static constexpr uint32_t COLOR_KISS = 0xFF4F8B;
+    // Kiss mode layout: small live preview in the top-right corner (must match the HAL's small preview size)
+    static constexpr int32_t PV_W       = 480;
+    static constexpr int32_t PV_H       = 270;
+    static constexpr int32_t PV_X       = 1280 - PV_W - 16;
+    static constexpr int32_t PV_Y       = 16;
+    static constexpr float PV_SCALE     = 0.375f;
+    static constexpr uint32_t STILL_MS  = 4000;
     static constexpr uint32_t COLOR_DIM  = 0x5A5A5A;
 
     static lv_obj_t* make_plain(lv_obj_t* parent)
@@ -264,7 +278,7 @@ private:
         localtime_r(&now_t, &now);
         int year = std::clamp(now.tm_year + 1900, TIME_YEAR_MIN, TIME_YEAR_MAX);
 
-        _time_panel = lv_obj_create(_camera_canvas->get());
+        _time_panel = lv_obj_create(lv_screen_active());
         lv_obj_set_size(_time_panel, 760, 440);
         lv_obj_center(_time_panel);
         lv_obj_remove_flag(_time_panel, LV_OBJ_FLAG_SCROLLABLE);
@@ -306,10 +320,26 @@ private:
 
     void create_kiss_ui()
     {
-        lv_obj_t* canvas = _camera_canvas->get();
+        lv_obj_t* screen = lv_screen_active();
 
-        // Toggle button (always visible on the preview)
-        _btn_kiss = lv_button_create(canvas);
+        // Kiss photo still (full screen, under the live preview)
+        _still = lv_image_create(screen);
+        lv_obj_set_pos(_still, 0, 0);
+        lv_obj_remove_flag(_still, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(_still, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(_camera_canvas->get());
+
+        // Overlay layer (full screen), never takes touches
+        _kiss_layer = make_plain(screen);
+        lv_obj_set_size(_kiss_layer, 1280, 720);
+        lv_obj_set_pos(_kiss_layer, 0, 0);
+        lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
+
+        _prompt = make_label(_kiss_layer, &lv_font_montserrat_44, 0xF4F3F3, "Blow a kiss at the camera!");
+        lv_obj_align(_prompt, LV_ALIGN_CENTER, 0, 120);
+
+        // Toggle button (always visible)
+        _btn_kiss = lv_button_create(screen);
         lv_obj_set_size(_btn_kiss, 190, 56);
         lv_obj_align(_btn_kiss, LV_ALIGN_BOTTOM_RIGHT, -16, -16);
         lv_obj_set_style_radius(_btn_kiss, 28, 0);
@@ -320,7 +350,7 @@ private:
         lv_obj_center(_btn_kiss_label);
 
         // Set date/time button, left of the Kiss mode button
-        _btn_time = lv_button_create(canvas);
+        _btn_time = lv_button_create(screen);
         lv_obj_set_size(_btn_time, 170, 56);
         lv_obj_align(_btn_time, LV_ALIGN_BOTTOM_RIGHT, -16 - 190 - 16, -16);
         lv_obj_set_style_radius(_btn_time, 28, 0);
@@ -329,21 +359,15 @@ private:
         lv_obj_add_event_cb(_btn_time, on_time_btn_clicked, LV_EVENT_CLICKED, this);
         lv_obj_center(make_label(_btn_time, &lv_font_montserrat_20, 0xF4F3F3, "Set time"));
 
-        // Overlay layer, same size as the canvas, never takes touches
-        _kiss_layer = make_plain(canvas);
-        lv_obj_set_size(_kiss_layer, lv_pct(100), lv_pct(100));
-        lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_background(_kiss_layer);
-
         _face_box = make_plain(_kiss_layer);
-        lv_obj_set_style_border_width(_face_box, 3, 0);
+        lv_obj_set_style_border_width(_face_box, 2, 0);
         lv_obj_set_style_border_color(_face_box, lv_color_hex(0x7FD1FF), 0);
         lv_obj_set_style_radius(_face_box, 10, 0);
         lv_obj_add_flag(_face_box, LV_OBJ_FLAG_HIDDEN);
 
         for (auto& dot : _mouth_dot) {
             dot = make_plain(_kiss_layer);
-            lv_obj_set_size(dot, 14, 14);
+            lv_obj_set_size(dot, 8, 8);
             lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(dot, lv_color_hex(COLOR_KISS), 0);
@@ -379,7 +403,7 @@ private:
 
         // Result banner
         _banner = make_label(_kiss_layer, &lv_font_montserrat_44, COLOR_KISS, "");
-        lv_obj_align(_banner, LV_ALIGN_TOP_MID, 0, 40);
+        lv_obj_align(_banner, LV_ALIGN_BOTTOM_MID, 0, -100);  // clear of the corner preview
         lv_obj_set_style_bg_color(_banner, lv_color_hex(0x000000), 0);
         lv_obj_set_style_bg_opa(_banner, LV_OPA_50, 0);
         lv_obj_set_style_pad_hor(_banner, 24, 0);
@@ -428,9 +452,9 @@ private:
                                        ? 0
                                        : GetHAL()->audioEvents.smackTimesMs.back();
             }
-            // Full screen so the face is drawn 1:1 over the preview
-            _is_camera_minimized = false;
+            // Small live preview in the corner; kiss photos are shown big
             update_camera_canvas();
+            hide_still();
             // Test ticket: checks printer wiring and baud without needing a kiss. Plain text first, so it
             // prints even if the printer ignores the ESC commands
             {
@@ -451,19 +475,56 @@ private:
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(COLOR_KISS), 0);
         } else {
             lv_obj_add_flag(_kiss_layer, LV_OBJ_FLAG_HIDDEN);
+            hide_still();
+            update_camera_canvas();
             lv_label_set_text(_btn_kiss_label, "Kiss mode");
             lv_obj_remove_flag(_btn_time, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_bg_color(_btn_kiss, lv_color_hex(0x383838), 0);
         }
     }
 
-    // Camera-frame (1280x720) point to canvas-local coordinates (the image is centered in the canvas)
+    // Camera-frame (1280x720) point to screen coordinates inside the small Kiss mode preview
     void frame_to_canvas(float fx, float fy, int32_t& x, int32_t& y)
     {
-        int32_t cw = lv_obj_get_width(_camera_canvas->get());
-        int32_t ch = lv_obj_get_height(_camera_canvas->get());
-        x          = (int32_t)fx - (1280 - cw) / 2;
-        y          = (int32_t)fy - (720 - ch) / 2;
+        x = PV_X + (int32_t)(fx * PV_SCALE);
+        y = PV_Y + (int32_t)(fy * PV_SCALE);
+    }
+
+    // Copy the captured kiss frame and show it full screen for a few seconds
+    void show_still(uint32_t now)
+    {
+        const uint8_t* frame = GetHAL()->getKissFrame();
+        if (frame == nullptr) {
+            return;
+        }
+        const uint32_t size = 1280 * 720 * 2;
+        if (_still_buf == nullptr) {
+            _still_buf = (uint8_t*)malloc(size);  // PSRAM (large allocations go there)
+            if (_still_buf == nullptr) {
+                return;
+            }
+        }
+        memcpy(_still_buf, frame, size);
+        _still_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+        _still_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+        _still_dsc.header.w      = 1280;
+        _still_dsc.header.h      = 720;
+        _still_dsc.header.stride = 1280 * 2;
+        _still_dsc.data_size     = size;
+        _still_dsc.data          = _still_buf;
+        lv_image_cache_drop(&_still_dsc);
+        lv_image_set_src(_still, &_still_dsc);
+        lv_obj_invalidate(_still);
+        lv_obj_remove_flag(_still, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(_prompt, LV_OBJ_FLAG_HIDDEN);
+        _still_until = now + STILL_MS;
+    }
+
+    void hide_still()
+    {
+        _still_until = 0;
+        if (_still) lv_obj_add_flag(_still, LV_OBJ_FLAG_HIDDEN);
+        if (_prompt) lv_obj_remove_flag(_prompt, LV_OBJ_FLAG_HIDDEN);
     }
 
     void show_banner(const char* text, uint32_t color, const lv_font_t* font, uint32_t now)
@@ -500,8 +561,7 @@ private:
         char line[32];
         snprintf(line, sizeof(line), "Kiss #%d\n", total);
         t += line;
-        cmd({0x1B, 0x64, 0x04});  // ESC d 4    feed 4 lines
-        GetHAL()->printerWrite(t);
+        GetHAL()->printerWriteTicket(t);  // appends a random story from /sd/kiss/stories, then feeds
     }
 
     void update_kiss_ui()
@@ -529,6 +589,7 @@ private:
                 _heart_big     = true;
                 audio::play_melody({72, 76, 79}, 0.12);  // rising C-E-G
                 GetHAL()->saveKissFrame("confirmed");
+                show_still(now);
                 print_kiss_ticket(true, out.confirmedCount + out.silentCount);
                 break;
             case kiss::AirKissDetector::Event::Silent:
@@ -538,6 +599,7 @@ private:
                 _heart_big     = false;
                 audio::play_melody({64, 67}, 0.1);  // softer, lower two-note
                 GetHAL()->saveKissFrame("silent");
+                show_still(now);
                 print_kiss_ticket(false, out.confirmedCount + out.silentCount);
                 break;
             case kiss::AirKissDetector::Event::PuckerStart:
@@ -558,7 +620,7 @@ private:
             int32_t x, y;
             frame_to_canvas(out.face.x, out.face.y, x, y);
             lv_obj_set_pos(_face_box, x, y);
-            lv_obj_set_size(_face_box, (int32_t)out.face.w, (int32_t)out.face.h);
+            lv_obj_set_size(_face_box, (int32_t)(out.face.w * PV_SCALE), (int32_t)(out.face.h * PV_SCALE));
             lv_obj_set_style_border_color(
                 _face_box,
                 lv_color_hex(out.state == kiss::AirKissDetector::State::Pucker ? COLOR_KISS : 0x7FD1FF), 0);
@@ -566,7 +628,7 @@ private:
             const kiss::AirKissDetector::Point* m[2] = {&out.mouthL, &out.mouthR};
             for (int i = 0; i < 2; i++) {
                 frame_to_canvas(m[i]->x, m[i]->y, x, y);
-                lv_obj_set_pos(_mouth_dot[i], x - 7, y - 7);
+                lv_obj_set_pos(_mouth_dot[i], x - 4, y - 4);
                 lv_obj_remove_flag(_mouth_dot[i], LV_OBJ_FLAG_HIDDEN);
             }
         } else {
@@ -602,6 +664,11 @@ private:
                  photo.c_str());
         lv_label_set_text(_label_counts, counts);
 
+        // Kiss photo timeout
+        if (_still_until != 0 && now >= _still_until) {
+            hide_still();
+        }
+
         // Banner timeout
         if (_banner_until != 0 && now >= _banner_until) {
             _banner_until = 0;
@@ -626,7 +693,12 @@ private:
 
     void update_camera_canvas()
     {
-        if (_is_camera_minimized) {
+        if (_kiss_mode) {
+            // The canvas is center-aligned, so its position is an offset from the screen center
+            _camera_canvas->setPos(PV_X + PV_W / 2 - 640, PV_Y + PV_H / 2 - 360);
+            _camera_canvas->setSize(PV_W, PV_H);
+            _camera_canvas->setRadius(12);
+        } else if (_is_camera_minimized) {
             _camera_canvas->setPos(141, 0);
             _camera_canvas->setSize(760, 440);
             _camera_canvas->setRadius(12);

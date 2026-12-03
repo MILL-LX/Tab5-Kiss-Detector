@@ -61,7 +61,9 @@ public:
     void captureKissFrame() override;
     void saveKissFrame(const std::string& label) override;
     std::string getLastKissPhoto() override;
+    const uint8_t* getKissFrame() override;
     void printerWrite(const std::string& data) override;
+    void printerWriteTicket(const std::string& head) override;
 
     void setSpeakerVolume(uint8_t volume) override;
     uint8_t getSpeakerVolume() override;

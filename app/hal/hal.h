@@ -223,6 +223,18 @@ public:
     virtual void printerWrite(const std::string& data)
     {
     }
+    // The last captured kiss frame (1280x720 RGB565, mirrored), or nullptr. Valid until the next
+    // captureKissFrame(): copy it if it must outlive that.
+    virtual const uint8_t* getKissFrame()
+    {
+        return nullptr;
+    }
+    // Kiss ticket: prints the head, then a random story from /sd/kiss/stories, then feeds the paper.
+    // Queued to a background task.
+    virtual void printerWriteTicket(const std::string& head)
+    {
+        printerWrite(head);
+    }
     // Name of the last photo written (empty if none), or an error note
     virtual std::string getLastKissPhoto()
     {
